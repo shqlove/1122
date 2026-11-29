@@ -267,6 +267,8 @@ class CanvasWorkflow:
                 raise CanvasError('双人场景需要独立主角音色、保留创作提示词和双人同期对白')
             for key, role, kind in [('scene_image', '场景', 'image'), ('b_audio', '配角音色', 'audio')]:
                 value = group['scene_assets'].get(key)
+                if not value and key == 'b_audio':
+                    continue
                 if not value:
                     raise CanvasError(f'双人场景缺少{role}')
                 path = project_asset(project, value)

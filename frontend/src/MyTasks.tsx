@@ -93,7 +93,7 @@ export function MyTasks({onGenerate,onResume,onEdit}:any) {
   const batches=[...new Set(items.map(i=>i.creation_id || i.batch_id).filter(Boolean))];
   const draftAction=async(item:any,action:string)=>{setActing(true);try{const draft=await api('workbench_video_draft',item.batch_id,action);if(action==='edit')onEdit(draft);else await refresh();}catch(e){setError(String(e));}finally{setActing(false);}};
   const resumeLegacy=async(item:any)=>{setActing(true);setActionError('');setMessage('正在查询此旧轮次并下载可用视频…');try{const result=await api('workbench_legacy_resume',item.id);await refresh();setMessage(result.message);}catch(e){setMessage('');setActionError(String(e));await refresh();}finally{setActing(false);}};
-  const canEdit=(item:any)=>!!item.batch_id && items.filter(i=>i.batch_id===item.batch_id).every(i=>!i.submitted && !i.busy && ['preparing','needs_review','attention','awaiting_approval'].includes(i.queue_phase));
+  const canEdit=(item:any)=>!!item.batch_id && !item.scene_sheet_id && items.filter(i=>i.batch_id===item.batch_id).every(i=>!i.submitted && !i.busy && ['preparing','needs_review','attention','awaiting_approval'].includes(i.queue_phase));
   const matching=items.filter(i=>(filters.batch==='all'||(i.creation_id || i.batch_id)===filters.batch) && (filters.project==='all'||i.project_id===filters.project) && (filters.provider==='all'||i.provider===filters.provider) &&
     `${i.submit_id || ''} ${i.task_id || ''} ${i.project_name} ${i.group_number} ${i.prompt || ''}`.toLowerCase().includes(filters.search.trim().toLowerCase()));
   const filtered=matching.filter(i=>filters.status==='all'||i.category===filters.status);

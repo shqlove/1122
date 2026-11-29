@@ -124,3 +124,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .scene-studio details { padding:8px 0; }
 .scene-studio summary { cursor:pointer; font-weight:600; }
 .scene-studio details[open]>label,.scene-studio details[open]>.scene-fields { margin-top:10px; }
+
+.legacy-nav summary { cursor:pointer; padding:12px; font-size:13px; color:#4b5563; }
+.legacy-nav[open] .nav-item { width:100%; }
+.scene-file { font-size:12px; overflow-wrap:anywhere; }
+.scene-studio label:has(>input[type=checkbox]) { display:flex; align-items:center; gap:6px; }

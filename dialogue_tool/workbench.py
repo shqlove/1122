@@ -406,6 +406,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                 category, label = 'attention', '本地视频缺失' if status == 'downloaded' else '待核查'
             elif status in ('draft', 'preparing', 'needs_review', 'awaiting_approval'):
                 category, label = 'draft', '待检查图片' if status == 'needs_review' else '准备中' if status == 'preparing' else '待提交'
+                if item.get('scene_sheet_id'):
+                    label = {'needs_review': '待核对素材', 'awaiting_approval': '待确认费用'}.get(phase, label)
             else:
                 category, label = 'running', '提交中' if status == 'submitting' else '生成中'
             items.append({**item, 'provider': provider, 'provider_label': '优云智算 H3' if provider == 'compshare' else '即梦',

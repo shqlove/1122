@@ -33,6 +33,10 @@ CHANNELS = {
 }
 
 
+def h3_video_credits(resolution, duration, context_ir):
+    return RATES[resolution] * duration + (5 if context_ir else 0)
+
+
 def channel_for(model):
     return 'compshare' if model in MODELS else 'dreamina'
 
@@ -251,6 +255,9 @@ class CompShareWorkflow(CanvasWorkflow):
             group = {**group, 'generation_bindings': {**group.get('generation_bindings', {}),
                      'voice_path': cfg['baseline_voice_path']}}
         payload, _ = super().inputs(project, group)
+        frozen = project.get('video_job', {}).get('reference_sha256')
+        if frozen is not None and frozen != {r['role']: r['sha256'] for r in payload['references']}:
+            raise CanvasError('本段固化素材发生变化，请重新核对制作单并入队')
         if segment_plan:
             actual = {ref['role']: ref['sha256'] for ref in payload['references']}
             if actual != segment_plan['reference_sha256']:
@@ -461,7 +468,7 @@ class CompShareWorkflow(CanvasWorkflow):
             if sheet['fingerprint'] != tasks[sheet['group_id']]['fingerprint']:
                 raise CanvasError('素材或参数已变化，请重新准备')
         optimization_fee = 5 if cfg.get('use_context_ir', True) else 0
-        cost = len(tasks) * (RATES[cfg['resolution']] * cfg['duration'] + optimization_fee)
+        cost = len(tasks) * h3_video_credits(cfg['resolution'], cfg['duration'], cfg.get('use_context_ir', True))
         speech_costs = {}
         if cfg.get('audio_first'):
             from .speech import SpeechClient, estimate

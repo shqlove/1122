@@ -12,7 +12,8 @@ from pathlib import Path
 
 from .service import Service
 from .workflow_api import WorkflowAPI
-from .compshare import channel_for
+from .compshare import channel_for, h3_video_credits
+from .scene_sheet import audio_quality, normalize_sheet, render_h3_segments, validate_sheet
 from .generation import _sha
 from .projects import original_frame, project_asset
 from .project_run import workflow_lock, AnalysisBusy
@@ -130,7 +131,9 @@ class VideoQueue:
         if group.get('scene_assets'):
             result['scene_assets'] = {}
             for key in ('scene_image', 'b_audio'):
-                original = project_asset(source, group['scene_assets'][key])
+                if key == 'b_audio' and not group['scene_assets'].get(key):
+                    continue
+                original = project_asset(source, group['scene_assets'].get(key) or '')
                 digest = _sha(original)
                 target = folder / (key + '-' + digest + original.suffix)
                 shutil.copy2(original, target)
@@ -225,6 +228,85 @@ class VideoQueue:
             self._start(jid, lambda jid=jid: self._prepare(jid))
         return {'job_ids': jobs, 'batch_id': batch_id}
 
+    def _scene_plan(self, store, sheet, options):
+        options = options or {}
+        sheet = normalize_sheet({**sheet, **{k: options[k] for k in ('ratio', 'resolution', 'use_context_ir') if k in options}})
+        validate_sheet(sheet)
+        if not all(sheet.get(k, '').strip() for k in ('a_name', 'b_name', 'setting')):
+            raise ValueError('请补全两个角色名和场景设定')
+        dual = options.get('include_b_audio', False)
+        if type(dual) is not bool:
+            raise ValueError('附带配角音色须为布尔值')
+        assets = store.references(sheet, dual)
+        scene_assets = {k: a['path'] for k, a in assets.items() if k in ('scene_image', 'b_audio')}
+        reviews = {}
+        warnings = []
+        for key, asset in assets.items():
+            side = {'a_image': 'a', 'b_image': 'b', 'scene_image': 'scene'}.get(key, key)
+            if key in sheet['asset_reviews']:
+                reviews[side] = {'sha256': asset['asset_id'], 'clean': True}
+            if asset['kind'] == 'audio':
+                quality = audio_quality(Path(asset['path']), self.service.config)
+                warnings.extend(f"{asset['name']}：{w}" for w in quality['warnings'])
+        gid = sheet.get('id') or 'scene'
+        group = {'id': gid, 'selected': True, 'reference_reviews': reviews, 'scene_assets': scene_assets,
+                 'person_a': sheet.get('a_look') or sheet['a_name'], 'person_b': sheet.get('b_look') or sheet['b_name'],
+                 'repaired_a': assets['a_image']['path'], 'repaired_b': assets['b_image']['path'],
+                 'generation_bindings': {'male_side': 'a', 'voice_path': assets['a_audio']['path']}}
+        source = {'directory': str(store.assets), 'name': sheet['name'], 'analysis_filter': {}, 'groups': [group]}
+        config = {'provider': 'compshare', 'model': 'MiniMax-H3', 'mode': 'm2v', 'prompt_mode': 'shared',
+                  'baseline_id': 'custom', 'channel_selected': True, 'preserve_prompt': True,
+                  'verbatim_prompt': True, 'mute_audio': False, **{k: sheet[k] for k in ('ratio', 'resolution', 'use_context_ir')}}
+        parts = render_h3_segments(sheet, dual)
+        slots = {'男主': 'a_image', '聆听者': 'b_image', '场景': 'scene_image', '音色': 'a_audio', '配角音色': 'b_audio'}
+        for index, part in enumerate(parts, 1):
+            generation = dict(config, global_prompt=part['prompt'], duration=part['duration'])
+            payload, _ = self.api.flow.h3.inputs(dict(source, generation=generation), group)
+            if any(r['sha256'] != assets[slots[r['role']]]['asset_id'] for r in payload['references']):
+                raise ValueError('素材在预览期间变化，请重新导入')
+            part.update(bound_prompt=payload['bound_prompt'], references=payload['role_bindings'],
+                        estimated_credits=h3_video_credits(config['resolution'], part['duration'], config['use_context_ir']))
+            warnings.extend(f"第 {index} 段：{w}" for w in part['warnings'])
+        return source, config, {'segments': parts, 'warnings': warnings,
+                                'total_credits': sum(p['estimated_credits'] for p in parts)}
+
+    def preview_scene_sheet(self, sheet_store, sheet, options):
+        return self._scene_plan(sheet_store, sheet, options)[2]
+
+    def create_from_scene_sheet(self, sheet_store, sheet, options):
+        source, config, preview = self._scene_plan(sheet_store, sheet, options)
+        batch_id = uuid.uuid4().hex
+        folder = self.service.projects.root / batch_id
+        folder.mkdir()
+        jobs = []
+        group = source['groups'][0]
+        try:
+            for index, part in enumerate(preview['segments'], 1):
+                jid = uuid.uuid4().hex
+                target = folder / jid
+                target.mkdir()
+                frozen = self._copy_group(source, group, target)
+                generation = dict(config, duration=part['duration'], global_prompt=part['prompt'])
+                job = {'id': jid, 'name': sheet['name'], 'directory': str(target), 'created_at': time.time(),
+                       'phase': 'review', 'analysis_filter': {}, 'groups': [frozen], 'generation': generation,
+                       'video_job': {'batch_id': batch_id, 'scene_sheet_id': sheet['id'], 'sheet_revision': sheet['revision'],
+                                     'source_project_id': 'scene-' + sheet['id'], 'source_project_name': sheet['name'],
+                                     'source_group_id': group['id'], 'group_number': 1, 'part': index,
+                                     'part_count': len(preview['segments']), 'voice_source': 'group',
+                                     'requested_config': dict(config, common_prompt=part['prompt'], duration=part['duration'])},
+                       'queue_state': {'phase': 'preparing', 'updated_at': time.time()}}
+                job['video_job']['reference_sha256'] = {r['role']: r['sha256'] for r in part['references']}
+                self.api.flow.h3.inputs(job, frozen)
+                jobs.append(job)
+            self.service.projects.save_many(jobs)
+        except Exception:
+            shutil.rmtree(folder)
+            raise
+        for job in jobs:
+            jid = job['id']
+            self._start(jid, lambda jid=jid: self._prepare(jid))
+        return {'batch_id': batch_id, 'job_ids': [j['id'] for j in jobs]}
+
     def _prepare(self, jid):
         with workflow_lock(Path(self.service.projects.get(jid)['directory'])):
             p = self.service.projects.get(jid)
@@ -233,6 +315,11 @@ class VideoQueue:
             if not check['ready']:
                 raise ValueError('；'.join(e['message'] for e in check['errors']))
             refs = check['execution_sheets'][0]['references']
+            if p['video_job'].get('scene_sheet_id') and any(
+                    r['type'] == 'audio' and not review_valid(p['groups'][0], dict(r, side='a_audio' if r['role'] == '音色' else 'b_audio'))
+                    for r in refs):
+                self._save_state(jid, 'needs_review', '请核对本段实际引用的图片与音色')
+                return
             if any(r['type'] == 'image' and not review_valid(p['groups'][0], r) for r in refs):
                 self._save_state(jid, 'needs_review', '请检查本条参考图片是否已清理水印和叠加字幕')
                 return
@@ -276,6 +363,14 @@ class VideoQueue:
         for ref in sheet['references']:
             if ref['type'] == 'image':
                 self.api.execute(jid, 'record_reference_review', dict(group_id=gid,side=ref['side'],sha256=ref['sha256'],clean=True))
+        if p['video_job'].get('scene_sheet_id'):
+            p = self.service.projects.get(jid)
+            reviews = p['groups'][0].setdefault('reference_reviews', {})
+            for ref in sheet['references']:
+                if ref['type'] == 'audio':
+                    side = 'a_audio' if ref['role'] == '音色' else 'b_audio'
+                    reviews[side] = {'sha256': ref['sha256'], 'clean': True}
+            self.service.projects.save(p)
         self._save_state(jid, 'preparing')
         return self._start(jid, lambda: self._prepare(jid))
 
@@ -545,7 +640,7 @@ class VideoQueue:
                 'available':bool(row['output'] and Path(row['output']).is_file()),
                 'duration':row['duration'], 'model':row['model'], 'resolution':row['resolution'], 'ratio':row['ratio'],
                 'created_at':row['created_at'], 'submit_id':row['submit_id'], 'task_id':row['task_id'],
-                'queue_phase':row['phase'], 'error':row.get('error') or row['task_error'], 'job_id':row['id'],
+                'scene_sheet_id':row.get('scene_sheet_id'), 'queue_phase':row['phase'], 'error':row.get('error') or row['task_error'], 'job_id':row['id'],
                 'assembly_id':links.get(row['id']), 'batch_id':row['batch_id'],
                 'creation_id':row.get('creation_id'), 'busy':row['busy'],
                 **{key:row[key] for key in ('tracking','platform_complete','local_available','complete_ready','complete_id','complete_output')},

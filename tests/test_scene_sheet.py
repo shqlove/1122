@@ -69,3 +69,48 @@ def test_export_validates_materials_and_writes_a_portable_bundle(tmp_path):
         prompts = z.read('分段视频提示词.txt').decode()
         assert prompts.count('你听我说。') == prompts.count('后来呢？') == 1
         assert '拍 B · 仅 A 说' in prompts
+
+
+@pytest.mark.parametrize('invalid', [True, float('nan'), float('inf'), -0.5, 1.25, 120.5])
+def test_invalid_shot_seconds(invalid):
+    draft = sheet()
+    draft['shots'][0]['seconds'] = invalid
+    with pytest.raises(ValueError, match='0.5'):
+        plan_segments(draft)
+
+
+def test_explicit_half_seconds_and_director_audit():
+    from dialogue_tool.scene_sheet import render_h3_segments
+    draft = sheet()
+    shot = dict(draft['shots'][0], seconds=4, text='字' * 14, camera='缓推', lighting_blocking='侧光',
+                visual='双手握杯', action='转身')
+    draft['shots'] = [dict(shot, seconds=s) for s in (1.5, 2.5, 4, 4, 4.5, 5)]
+    draft['shots'][4]['segment_break_after'] = True
+    one, two = render_h3_segments(draft)
+    assert (one['seconds'], one['duration'], two['duration']) == (16.5, 17, 5)
+    assert '1.5–4秒' in one['prompt'] and '0–5秒' in two['prompt']
+    assert all(w in one['prompt'] for w in ('缓推','侧光','转身','双手握杯','闭唇','【最高优先级：音频规则】'))
+    assert all(any(word in w for w in one['warnings']) for word in ('15 秒','4 镜','碎镜','65','串嘴'))
+    assert any('跳切' in w for w in two['warnings'])
+    assert '<Picture 3>' in one['bound_prompt'] and '<Audio 2>' not in one['bound_prompt']
+    assert '@配角音色' not in one['prompt']
+    assert '@配角音色' in render_h3_segments(draft, True)[0]['prompt']
+
+
+def test_course_template_and_legacy_defaults():
+    from dialogue_tool.scene_sheet import image_prompts, normalize_sheet
+    draft = normalize_sheet(dict(name='空镜', a_look='短发蓝衣', setting='窗边茶室'))
+    assert (draft['limit'], draft['ratio'], draft['channel'], draft['resolution'], draft['use_context_ir']) == (15,'4:3','compshare','480P',True)
+    prompts = image_prompts(draft)
+    assert all(v in prompts['a'] for v in ('短发蓝衣','纯白无缝背景','16:9','ARRI Alexa 65','左侧 1/5','右侧 2/5','下侧 2/5','中性、微笑、严肃、愤怒、惊讶、思考','反向负面词'))
+    assert '窗边茶室' in prompts['scene']
+    draft['rounds'] = {'director': {'scene_prompt':'无人的西窗'}}
+    assert image_prompts(draft)['scene'] == '无人的西窗'
+
+
+def test_silent_reaction_and_subminimum_h3_duration():
+    draft = sheet()
+    draft['shots'] = [dict(draft['shots'][0], text='', seconds=2.5)]
+    part, = plan_segments(draft)
+    assert part['seconds'] == 2.5 and part['duration'] == 4
+    assert not any('串嘴' in w for w in part['warnings'])

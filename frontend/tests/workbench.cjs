@@ -97,6 +97,16 @@ const assert = require("node:assert/strict");
             async (...args) => {
               window.__calls.push([name, ...args]);
               if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:[]};
+              if(name === "scene_image_prompts") return {a:"主角三视图",b:"配角三视图",scene:"无人空镜"};
+              if(name === "scene_choose_asset") {
+                const key = args[0];
+                return {asset_id:key, kind:key.endsWith("audio")?"audio":"image", name:key};
+              }
+              if(name === "scene_preview") return "about:blank";
+              if(name === "scene_queue_preview") return {total_credits:70,warnings:[],segments:[{
+                duration:13,estimated_credits:70,bound_prompt:"<Picture 1> <Picture 2> <Picture 3> <Audio 1>",references:[]
+              }]};
+              if(name === "scene_enqueue") return {batch_id:"scene-test",job_ids:["job-1"]};
               if(name === "scene_save") {
                 const saved={...args[0], id:"test-scene", revision:args[0].revision+1};
                 window.__sceneSheets=[saved];
@@ -334,11 +344,18 @@ const assert = require("node:assert/strict");
       ),
     };
   };
+  async function enterLegacyNavigation() {
+    await page.getByRole('heading',{name:'双人场景制作',exact:true}).waitFor();
+    assert.equal(await page.locator('.legacy-nav').getAttribute('open'), null);
+    await page.getByText('旧版剧集拆解（备用）',{exact:true}).click();
+    await page.getByRole('button',{name:'图片组总览',exact:true}).click();
+  }
   // Match pywebview.create_window(html=...): an opaque about:blank origin, not secure file://.
   await page.goto('about:blank');
   await page.evaluate(initializeBackend);
   assert.deepEqual(await page.evaluate(()=>({secure:isSecureContext,uuid:typeof crypto.randomUUID})),{secure:false,uuid:'undefined'});
   await page.setContent(fs.readFileSync(path.join(validation,'workbench.html'),'utf8'));
+  await enterLegacyNavigation();
   await page.getByRole("heading", { name: "图片组总览", exact: true }).waitFor();
   await page.getByRole("button", {name:"导入与拆解",exact:true}).click();
   assert.equal(await page.locator(".project-card").count(), 1);
@@ -833,6 +850,7 @@ const assert = require("node:assert/strict");
   await page.goto('about:blank');
   await page.evaluate(initializeBackend);
   await page.setContent(fs.readFileSync(path.join(validation,'workbench.html'),'utf8'));
+  await enterLegacyNavigation();
   await page.getByRole('heading',{name:'图片组总览',exact:true}).waitFor();
   await page.evaluate(()=>{window.__failApi={workbench_video_preset:'测试配置读取失败'};});
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
@@ -1053,6 +1071,30 @@ const assert = require("node:assert/strict");
   await page.screenshot({path:path.join(validation,'scene-production.png')});
   assert.deepEqual(errors,[]);
   console.log('PASS: scene draft keeps speaker and visible character independent after reopening');
+  assert.equal(await page.getByLabel('分辨率',{exact:true}).inputValue(),'480P');
+  assert.ok(await page.getByLabel('Context-IR',{exact:true}).isChecked());
+  assert.ok(!(await page.getByLabel('附带配角音色',{exact:true}).isChecked()));
+  await page.getByLabel('镜头 1 秒数').fill('12.5');
+  await page.getByLabel('在此处分段').check();
+  await page.getByLabel('机位与运镜',{exact:true}).fill('中景缓推');
+  const sceneRefs = page.locator('.scene-reference');
+  for(let i=0;i<4;i++) {
+    const ref=sceneRefs.nth(i);
+    await ref.getByRole('button',{name:/导入图片|导入音频/}).click();
+    await ref.getByText('待核对',{exact:true}).waitFor();
+    await ref.getByRole('button',{name:'核对通过'}).click();
+    await ref.getByText('已锁定',{exact:true}).waitFor();
+  }
+  await page.getByRole('button',{name:'预览分段任务与绑定'}).click();
+  await page.getByText('<Picture 1> <Picture 2> <Picture 3> <Audio 1>',{exact:true}).waitFor();
+  const beforeEnqueue = await page.evaluate(()=>window.__calls.length);
+  await page.getByRole('button',{name:'送入生成队列（去确认费用）'}).click();
+  await page.getByRole('heading',{name:'本次批次',exact:true}).waitFor();
+  const sceneCalls = await page.evaluate(n=>window.__calls.slice(n),beforeEnqueue);
+  assert.equal(sceneCalls.filter(c=>c[0]==='scene_enqueue').length,1);
+  assert.equal(sceneCalls.find(c=>c[0]==='scene_enqueue')[2].include_b_audio,false);
+  assert.ok(!sceneCalls.some(c=>c[0]==='workbench_video_approve'));
+  console.log('PASS: scene asset locks, half-second shots, one-audio preview and enqueue without approval');
   await browser.close();
 })().catch(async (e) => {
   console.error(e);

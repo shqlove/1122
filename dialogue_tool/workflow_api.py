@@ -134,7 +134,7 @@ class WorkflowAPI:
                            'person_a':g.get('person_a'),'person_b':g.get('person_b'),
                            'required_character_status':g.get('required_character_status'),
                            'required_character_side':g.get('required_character_side'),
-                           'frame_a':g['frame_a'],'frame_b':g['frame_b'],
+                           'frame_a':g.get('frame_a'),'frame_b':g.get('frame_b'),
                            'repaired_a':g.get('repaired_a'),'repaired_b':g.get('repaired_b')})
         cfg = p.get('generation',{})
         def jobs(config):

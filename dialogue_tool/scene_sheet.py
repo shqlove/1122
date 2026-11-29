@@ -8,7 +8,9 @@ import uuid
 from pathlib import Path
 from zipfile import ZipFile
 
-from .assets import catalog
+from .assets import AUDIO, IMAGES, catalog, import_asset
+from .media import probe
+from .providers import run
 from .projects import file_digest
 from .project_run import workflow_lock
 
@@ -18,38 +20,160 @@ SLOTS = {
 }
 
 
+def normalize_sheet(data):
+    sheet = {'ratio': '4:3', 'limit': 15, 'channel': 'compshare', 'resolution': '480P',
+             'use_context_ir': True, 'source_copy': {}, 'rounds': {}, 'a_look': '', 'b_look': '',
+             'a_voice_desc': '', 'b_voice_desc': '', 'asset_reviews': {}, 'assets': {}, **data}
+    if isinstance(sheet['source_copy'], str):
+        sheet['source_copy'] = {'original': sheet['source_copy']}
+    sheet['shots'] = [{'camera': '', 'lighting_blocking': '', 'action': '', 'visual': '',
+                       'segment_break_after': False, **s} for s in data.get('shots', [])]
+    sheet['asset_reviews'] = {k: v for k, v in sheet['asset_reviews'].items()
+                              if k in sheet['assets'] and isinstance(v, dict)
+                              and v.get('sha256') == sheet['assets'][k] and v.get('verified') is True}
+    return sheet
+
+
+def validate_shot(shot):
+    if shot['speaker'] not in ('A', 'B') or shot['focus'] not in ('A', 'B', 'AB'):
+        raise ValueError('请为每个镜头选择说话人和画面人物')
+    seconds = shot['seconds']
+    if type(seconds) not in (int, float) or not 0 <= seconds <= 120 or seconds * 2 % 1:
+        raise ValueError('单镜时长为 0（自动估时）或 0.5 至 120 秒，以 0.5 秒为步长')
+    if type(shot.get('segment_break_after', False)) is not bool:
+        raise ValueError('导演切点须为布尔值')
+
+
 def validate_sheet(data):
-    name = data['name'].strip()
-    if not name:
+    if not data['name'].strip():
         raise ValueError('请填写制作单名称')
     if data['limit'] not in (15, 30) or data['ratio'] not in ('4:3', '9:16', '16:9'):
         raise ValueError('片段上限或画幅无效')
+    if data.get('channel', 'compshare') != 'compshare' or data.get('resolution', '480P') not in ('480P', '768P', '1080P'):
+        raise ValueError('请选择 H3 通道及支持的分辨率')
+    if type(data.get('use_context_ir', True)) is not bool or type(data.get('include_b_audio', False)) is not bool:
+        raise ValueError('Context-IR 和配角音色开关须为布尔值')
     for shot in data['shots']:
-        if shot['speaker'] not in ('A', 'B') or shot['focus'] not in ('A', 'B', 'AB'):
-            raise ValueError('请为每个镜头选择说话人和画面人物')
-        if type(shot['seconds']) is not int or not 0 <= shot['seconds'] <= 120:
-            raise ValueError('单镜时长应为 0 至 120 的整数，0 表示自动估时')
+        validate_shot(shot)
     if any(k not in SLOTS or not re.fullmatch('[0-9a-f]{64}', v) for k, v in data['assets'].items()):
         raise ValueError('素材引用无效')
 
 
 def plan_segments(sheet):
     segments = []
+    limit = sheet.get('limit', 15)
+    explicit = any(s.get('segment_break_after') for s in sheet['shots'])
+    new_part = True
     for number, shot in enumerate(sheet['shots'], 1):
+        validate_shot(shot)
         speech = shot['text'].strip()
-        if not speech:
-            raise ValueError(f'镜头 {number} 缺少台词')
-        length = len(re.findall(r'[\w]', speech, re.UNICODE))
-        seconds = shot['seconds'] or max(1, math.ceil(length / 5))
-        if seconds > sheet['limit']:
-            raise ValueError(f'镜头 {number} 预计 {seconds} 秒，超过 {sheet["limit"]} 秒，请在自然停顿处拆开')
-        if not segments or segments[-1]['seconds'] + seconds > sheet['limit']:
-            segments.append({'seconds': 0, 'shots': []})
-        segments[-1]['shots'].append({**shot, 'number': number, 'seconds': seconds})
-        segments[-1]['seconds'] += seconds
+        if not speech and not (shot['seconds'] and (shot.get('action') or shot.get('visual'))):
+            raise ValueError(f'镜头 {number} 缺少台词或定时反应动作')
+        seconds = shot['seconds'] or max(1, math.ceil(len(re.findall(r'\w', speech)) / 5))
+        if seconds > (30 if explicit else limit):
+            raise ValueError(f'镜头 {number} 超过时长上限，请在自然停顿处拆开')
+        if new_part or (not explicit and segments[-1]['seconds'] + seconds > limit):
+            segments.append({'seconds': 0, 'shots': [], 'warnings': []})
+        part = segments[-1]
+        start = part['seconds']
+        part['seconds'] += seconds
+        if part['seconds'] > 30:
+            raise ValueError(f'镜头 {number} 所在分段超过 H3 的 30 秒上限，请增加导演切点')
+        part['shots'].append({**shot, 'number': number, 'start': start, 'end': part['seconds'], 'seconds': seconds})
+        new_part = shot.get('segment_break_after', False)
     if not segments:
         raise ValueError('请至少添加一镜台词')
+    for i, part in enumerate(segments):
+        shots, warnings = part['shots'], part['warnings']
+        part['duration'] = max(4, math.ceil(part['seconds']))
+        if part['seconds'] > 15:
+            warnings.append('单段超过 15 秒，建议 12–15 秒')
+        elif part['seconds'] < 12:
+            warnings.append('单段不足 12 秒，建议 12–15 秒')
+        if len(shots) < 3:
+            warnings.append('单段不足 3 镜，建议 3–4 镜')
+        if len(shots) > 4:
+            warnings.append('单段超过 4 镜，建议 3–4 镜')
+        if sum(len(re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', s['text'])) for s in shots) > 65:
+            warnings.append('单段台词超过 65 个汉字，建议 50–60 字')
+        for s in shots:
+            if s['seconds'] <= 1.5:
+                warnings.append(f"镜头 {s['number']} 为 ≤1.5 秒碎镜")
+            if s['text'].strip() and s['focus'] not in (s['speaker'], 'AB'):
+                warnings.append(f"镜头 {s['number']} 说话人与正脸焦点互斥，有 H3 串嘴风险")
+            if not s['text'].strip() and s is not shots[-1]:
+                warnings.append(f"镜头 {s['number']} 的无台词反应建议移到尾拍")
+        if i and segments[i-1]['shots'][-1]['focus'] == shots[0]['focus']:
+            warnings.append('接头前后焦点相同，请错开景别防跳切')
     return segments
+
+
+def image_prompts(sheet):
+    template = (Path(__file__).with_name('resources') / 'lesson4-character.txt').read_text('utf8').strip()
+    director = sheet.get('rounds', {}).get('director', {})
+    room = director.get('scene_prompt') or sheet.get('scene_prompt') or ''
+    return {**{role: template.replace('（此处填入识别出来的提示词）', sheet.get(role + '_look') or sheet.get(role + '_name', ''))
+               for role in ('a', 'b')},
+            'scene': room.strip() or sheet.get('setting', '') + '。无人场景空镜，交代空间、陈设和光源方向。'}
+
+
+def render_h3_segments(sheet, include_b_audio=False):
+    from .generation import bind_prompt
+    tokens = {'男主': '<Picture 1>', '聆听者': '<Picture 2>', '场景': '<Picture 3>', '音色': '<Audio 1>'}
+    if include_b_audio:
+        tokens['配角音色'] = '<Audio 2>'
+    parts = plan_segments(sheet)
+    names = {'A': sheet['a_name'], 'B': sheet['b_name']}
+    voice_a = '严格绑定 @音色，保持原声的音高、语速、口音和质感。' + sheet.get('a_voice_desc', '')
+    voice_b = ('严格绑定 @配角音色。' if include_b_audio else
+               '绝对不能使用 @音色，必须使用与主角截然不同的对比声线。') + (sheet.get('b_voice_desc') or '年轻、明亮清晰，与主角区分。')
+    director = sheet.get('rounds', {}).get('director', {})
+    for part in parts:
+        lines = [f"{sheet.get('ratio', '4:3')} 真人电影同期对话。@男主 {names['A']}，@聆听者 {names['B']}，分别锁定各自三视图的脸、服装与发型。",
+                 f"@场景 锁定无人空镜的空间、陈设与光线。{sheet['setting']}。保持左右站位与180度轴线，画面只出现这两人。",
+                 ' '.join(str(director.get(k, '')) for k in ('a_character', 'b_character', 'height_difference')).strip(),
+                 f"{names['A']} {voice_a}", f"{names['B']} {voice_b}"]
+        for shot in part['shots']:
+            who = shot['speaker']
+            other = names['B' if who == 'A' else 'A']
+            focus = '双人同框' if shot['focus'] == 'AB' else '拍 ' + shot['focus']
+            lines.append(f"{shot['start']:g}–{shot['end']:g}秒 镜头 {shot['number']} · {focus}" +
+                         (f" · 仅 {who} 说" if shot['text'].strip() else ' · 无台词反应'))
+            lines.extend(shot.get(k, '') for k in ('camera', 'lighting_blocking', 'action', 'visual'))
+            if shot['text'].strip():
+                lines.append(f"{names[who]}正脸可见，明显张嘴说话，{voice_a if who == 'A' else voice_b} {names[who]}：“{shot['text']}” "
+                             f"口型精准同步，{other}闭唇，句末收口。")
+            else:
+                lines.append('两人闭唇，无对白。')
+        lines += ['【最高优先级：音频规则】', f"{names['A']} {voice_a} {names['B']} {voice_b}",
+                  '绝对禁止复现参考录音中的具体语句、原句、语气词碎片、杂音或非台词声音。两人只说各镜指定台词，不替换、增删或改写。文本台词优先于录音内容；冲突时无条件服从文本。每秒约五字，自然停顿。',
+                  '【全局禁止项】禁止额外发言、字幕、背景音乐、画外音、内心独白及电话另一端语音。禁止因对口型扭曲姿态、说话闭嘴或听者串嘴。禁止突兀人造强光、夸张丁达尔光束、塑料磨皮或3D动画质感。']
+        part['prompt'] = '\n'.join(s for s in lines if s)
+        part['bound_prompt'] = bind_prompt(part['prompt'], tokens)
+    return parts
+
+
+def audio_quality(path, config):
+    duration = float(probe(path, config['ffprobe'])['format']['duration'])
+    if not 2 <= duration <= 15.08:
+        raise ValueError('H3 参考音频须为 2–15.08 秒')
+    result = run([config['ffmpeg'], '-nostdin', '-hide_banner', '-i', str(path), '-map', '0:a:0',
+                  '-af', 'silencedetect=noise=-40dB:d=0.12', '-f', 'null', '-'], 30)
+    if result.returncode:
+        raise ValueError('无法检测音频静音：' + result.stderr[-300:])
+    intervals = []
+    start = 0
+    for event, value in re.findall(r'silence_(start|end):\s*([\d.eE+-]+)', result.stderr):
+        at = max(0, min(duration, float(value)))
+        if event == 'start':
+            start = at
+        else:
+            intervals.append((start, at))
+    effective = max(0, duration - sum(b - a for a, b in intervals))
+    return {'duration': duration, 'speech_seconds': round(effective, 3),
+            'leading_silence': intervals[0][1] if intervals and intervals[0][0] < .01 else 0,
+            'trailing_silence': duration - intervals[-1][0] if intervals and intervals[-1][1] >= duration - .02 else 0,
+            'warnings': ['净有效语音估计不足 3.5 秒'] if effective < 3.5 else []}
 
 
 class SceneSheets:
@@ -59,9 +183,10 @@ class SceneSheets:
         self.assets = self.folder / 'assets'
 
     def sheets(self):
-        return [json.loads(p.read_text('utf8')) for p in sorted(self.folder.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)]
+        return [normalize_sheet(json.loads(p.read_text('utf8'))) for p in sorted(self.folder.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)]
 
     def save(self, data):
+        data = normalize_sheet(data)
         validate_sheet(data)
         key = data.get('id') or uuid.uuid4().hex
         if not re.fullmatch('[0-9a-f]{32}', key):
@@ -78,33 +203,66 @@ class SceneSheets:
             os.replace(temp, target)
         return saved
 
-    def export(self, sheet, target):
-        validate_sheet(sheet)
-        segments = plan_segments(sheet)
+    def load(self, sheet_id):
+        if not isinstance(sheet_id, str) or not re.fullmatch('[0-9a-f]{32}', sheet_id):
+            raise ValueError('制作单编号无效')
+        return normalize_sheet(json.loads((self.folder / (sheet_id + '.json')).read_text('utf8')))
+
+    def import_file(self, slot, file_path, config, sheet_id=None):
+        label, kind = SLOTS[slot]
+        if Path(file_path).suffix.lower() not in (IMAGES if kind == 'image' else AUDIO):
+            raise ValueError(f'请选择{label}文件')
+        with workflow_lock(self.folder):
+            sheet = self.load(sheet_id) if sheet_id else None
+            quality = audio_quality(Path(file_path), config) if kind == 'audio' else {}
+            asset = import_asset(file_path, self.assets, config, voice=kind == 'audio')
+            if kind == 'audio':
+                asset.update(quality)
+                target = self.assets / (asset['asset_id'] + '.json')
+                temp = target.with_suffix('.tmp')
+                temp.write_text(json.dumps(asset, ensure_ascii=False), 'utf8')
+                os.replace(temp, target)
+            if sheet:
+                sheet['assets'][slot] = asset['asset_id']
+                self.save(sheet)
+            return asset
+
+    def asset_catalog(self, config):
+        records = catalog(self.assets)
+        for asset in records:
+            if asset['kind'] == 'audio' and 'speech_seconds' not in asset:
+                try:
+                    asset.update(audio_quality(Path(asset['path']), config))
+                except (ValueError, OSError, RuntimeError) as exc:
+                    asset['warnings'] = [str(exc)]
+        return [{k: v for k, v in a.items() if k != 'path'} for a in records]
+
+    def references(self, sheet, include_b_audio):
         assets = {a['asset_id']: a for a in catalog(self.assets)}
         records = {}
         for key, (label, kind) in SLOTS.items():
+            if key == 'b_audio' and not include_b_audio:
+                continue
             asset = assets.get(sheet['assets'].get(key))
             if not asset or asset['kind'] != kind:
                 raise ValueError(f'请先选择{label}')
-            path = Path(asset['path'])
-            if file_digest(path) != asset['asset_id']:
+            path = Path(asset['path']).resolve(strict=True)
+            if not path.is_relative_to(self.assets.resolve()) or file_digest(path) != asset['asset_id']:
                 raise ValueError(f'{label}文件已变化，请重新导入')
-            records[key] = (path, label + path.suffix)
+            records[key] = asset
+        return records
+
+    def export(self, sheet, target):
+        sheet = normalize_sheet(sheet)
+        validate_sheet(sheet)
+        dual = sheet.get('include_b_audio', False)
+        assets = self.references(sheet, dual or bool(sheet['assets'].get('b_audio')))
+        records = {k: (Path(a['path']), SLOTS[k][0] + Path(a['path']).suffix) for k, a in assets.items()}
         if not all(sheet[k].strip() for k in ('a_name', 'b_name', 'setting')):
             raise ValueError('请补全两个角色名和场景设定')
-        text = []
-        for index, segment in enumerate(segments, 1):
-            text.extend([f'第 {index} 段 · {segment["seconds"]} 秒 · {sheet["ratio"]}',
-                         f'统一场景：{sheet["setting"]}，参考场景图。',
-                         f'A {sheet["a_name"]} 参考 A三视图、A音色；B {sheet["b_name"]} 参考 B三视图、B音色。',
-                         '音频仅参考音色。按指定台词说话，不加字幕或背景音乐。'])
-            for shot in segment['shots']:
-                focus = '双人同框' if shot['focus'] == 'AB' else f'拍 {shot["focus"]}'
-                text.append(f'镜头 {shot["number"]} · {shot["seconds"]} 秒 · {focus} · 仅 {shot["speaker"]} 说：“{shot["text"]}”')
-                if shot['action'].strip():
-                    text.append(shot['action'])
-            text.append('')
+        segments = render_h3_segments(sheet, dual)
+        text = [f"第 {i} 段 · {part['duration']} 秒\n" + part['bound_prompt']
+                for i, part in enumerate(segments, 1)]
         manifest = {**sheet, 'segments': segments, 'files': {k: n for k, (_, n) in records.items()}}
         target = Path(target)
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as f:

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Download, Plus, Save, Trash2, Upload } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -11,6 +12,13 @@ type Shot = {
   text: string;
   action: string;
   seconds: number;
+  start?: number;
+  end?: number;
+  number?: number;
+  camera?: string;
+  lighting_blocking?: string;
+  visual?: string;
+  segment_break_after?: boolean;
 };
 type Sheet = {
   id: string;
@@ -21,6 +29,15 @@ type Sheet = {
   b_name: string;
   a_look?: string;
   b_look?: string;
+  a_voice_desc?: string;
+  b_voice_desc?: string;
+  source_copy?: Record<string, string>;
+  rounds?: Record<string, Record<string, string>>;
+  asset_reviews?: Record<string, { sha256: string; verified: boolean }>;
+  resolution: string;
+  channel: string;
+  use_context_ir: boolean;
+  include_b_audio?: boolean;
   ratio: string;
   limit: number;
   shots: Shot[];
@@ -31,6 +48,10 @@ type Asset = {
   name: string;
   kind: string;
   duration: number | null;
+  speech_seconds?: number;
+  leading_silence?: number;
+  trailing_silence?: number;
+  warnings?: string[];
 };
 const slots = [
   ["a_image", "主角三视图", "image"],
@@ -54,7 +75,10 @@ const blank = (): Sheet => ({
   a_name: "",
   b_name: "",
   ratio: "4:3",
-  limit: 30,
+  limit: 15,
+  resolution: "480P",
+  channel: "compshare",
+  use_context_ir: true,
   shots: [blankShot()],
   assets: {},
 });
@@ -68,6 +92,8 @@ function Reference({
   assets,
   onPick,
   onImport,
+  onVerify,
+  locked,
   disabled,
 }: {
   label: string;
@@ -76,6 +102,8 @@ function Reference({
   assets: Asset[];
   onPick: (id: string) => void;
   onImport: () => void;
+  onVerify: () => void;
+  locked: boolean;
   disabled: boolean;
 }) {
   const [url, setUrl] = useState("");
@@ -96,9 +124,37 @@ function Reference({
       active = false;
     };
   }, [value]);
+  const asset = assets.find((a) => a.asset_id === value);
   return (
     <div className="scene-reference">
       <strong>{label}</strong>
+      <Badge variant={locked ? "default" : "secondary"}>
+        {value ? (locked ? "已锁定" : "待核对") : "未导入"}
+      </Badge>
+      {asset?.duration != null && (
+        <small>
+          总长 {asset.duration.toFixed(2)} 秒
+          {asset.speech_seconds != null && (
+            <>
+              {" "}
+              · 净有效语音约 {asset.speech_seconds.toFixed(2)} 秒 · 首尾静音{" "}
+              {asset.leading_silence?.toFixed(2)} /{" "}
+              {asset.trailing_silence?.toFixed(2)} 秒
+            </>
+          )}
+          {asset.warnings?.map((w) => (
+            <span key={w}> · {w}</span>
+          ))}
+        </small>
+      )}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={!url || disabled || locked}
+        onClick={onVerify}
+      >
+        核对通过
+      </Button>
       {url &&
         (kind === "image" ? (
           <img src={url} alt={label} />
@@ -134,14 +190,65 @@ function Reference({
   );
 }
 
-export function SceneStudio({ ready }: { ready: boolean }) {
+export function SceneStudio({
+  ready,
+  onEnqueued,
+}: {
+  ready: boolean;
+  onEnqueued: (id: string) => void;
+}) {
   const [form, setForm] = useState<Sheet>(() => pending || blank());
   const [sheets, setSheets] = useState<Sheet[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const [plan, setPlan] = useState<{ seconds: number; shots: Shot[] }[]>([]);
+  const [plan, setPlan] = useState<
+    { seconds: number; shots: Shot[]; warnings?: string[] }[]
+  >([]);
+  const [preview, setPreview] = useState<{
+    total_credits: number;
+    warnings: string[];
+    segments: {
+      duration: number;
+      bound_prompt: string;
+      estimated_credits: number;
+      references: {
+        role: string;
+        token: string;
+        path: string;
+        sha256: string;
+      }[];
+    }[];
+  } | null>(null);
+  const [prompts, setPrompts] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!loaded) return;
+    let active = true;
+    const timer = setTimeout(
+      () =>
+        api("scene_image_prompts", form)
+          .then((v) => {
+            if (active) setPrompts(v);
+          })
+          .catch((e) => {
+            if (active) setMessage(String(e));
+          }),
+      150,
+    );
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [
+    loaded,
+    form.a_name,
+    form.b_name,
+    form.a_look,
+    form.b_look,
+    form.setting,
+    form.rounds,
+  ]);
   const [planError, setPlanError] = useState("");
   const [dirty, setDirty] = useState(Boolean(pending));
   const [retry, setRetry] = useState(0);
@@ -192,6 +299,7 @@ export function SceneStudio({ ready }: { ready: boolean }) {
   function edit(changes: Partial<Sheet>) {
     const next = { ...form, ...changes };
     pending = next;
+    setPreview(null);
     setForm(next);
     setDirty(true);
     setMessage("");
@@ -201,6 +309,7 @@ export function SceneStudio({ ready }: { ready: boolean }) {
     pending = null;
     lastId = next.id;
     setDirty(false);
+    setPreview(null);
     setForm(next);
     setMessage("");
   }
@@ -245,7 +354,45 @@ export function SceneStudio({ ready }: { ready: boolean }) {
         )}
       </div>
     );
-  const complete = slots.every(([key]) => !!form.assets[key]);
+  const complete = slots.every(
+    ([key]) =>
+      (key === "b_audio" && !form.include_b_audio) || !!form.assets[key],
+  );
+  function pick(key: string, id: string) {
+    const assets = { ...form.assets };
+    const reviews = { ...form.asset_reviews };
+    if (id !== assets[key]) delete reviews[key];
+    if (id) assets[key] = id;
+    else delete assets[key];
+    edit({ assets, asset_reviews: reviews });
+  }
+  function roundField(round: string, key: string, label: string) {
+    return (
+      <label key={key}>
+        {label}
+        <Textarea
+          value={form.rounds?.[round]?.[key] || ""}
+          onChange={(e) =>
+            edit({
+              rounds: {
+                ...form.rounds,
+                [round]: { ...form.rounds?.[round], [key]: e.target.value },
+              },
+            })
+          }
+        />
+      </label>
+    );
+  }
+  async function copyPrompt(key: string, area: HTMLTextAreaElement | null) {
+    if (navigator.clipboard?.writeText)
+      await navigator.clipboard.writeText(prompts[key]);
+    else {
+      area?.select();
+      if (!document.execCommand("copy")) throw Error("请选中提示词后复制");
+    }
+    setMessage("提示词已复制");
+  }
   return (
     <fieldset disabled={busy} className="scene-studio">
       <div className="row wrap">
@@ -291,6 +438,7 @@ export function SceneStudio({ ready }: { ready: boolean }) {
             pending = null;
             lastId = form.id;
             setDirty(false);
+            setPreview(null);
             setLoaded(false);
             setMessage("");
             setRetry((r) => r + 1);
@@ -339,47 +487,109 @@ export function SceneStudio({ ready }: { ready: boolean }) {
           />
         </label>
         <details>
-          <summary>准备生图提示词</summary>
+          <summary>原口播与三轮制作记录</summary>
           <div className="scene-fields">
-            {(["a", "b"] as const).map((role) => (
-              <label key={role}>
-                {role === "a" ? "主角" : "配角"}主体正向词
+            {[
+              ["original", "原爆款口播"],
+              ["final", "洗稿定稿"],
+              ["source", "来源"],
+            ].map(([key, label]) => (
+              <label key={key}>
+                {label}
                 <Textarea
-                  placeholder="外貌、发型、服装，或说明遵循哪张人物参考照片"
-                  value={form[role + "_look"] || ""}
-                  onChange={(e) => edit({ [role + "_look"]: e.target.value })}
+                  value={form.source_copy?.[key] || ""}
+                  onChange={(e) =>
+                    edit({
+                      source_copy: {
+                        ...form.source_copy,
+                        [key]: e.target.value,
+                      },
+                    })
+                  }
                 />
               </label>
             ))}
+            {roundField("dialogue", "candidates", "第一轮 · 候选对白")}
+            {roundField("dialogue", "selected", "选定版本与对白")}
+            {roundField(
+              "director",
+              "a_character",
+              "第二轮 · 主角年龄、身高、性格与语气",
+            )}
+            {roundField(
+              "director",
+              "b_character",
+              "配角年龄、身高、性格与语气",
+            )}
+            {roundField("director", "height_difference", "身高差与站位")}
+            {roundField("director", "scene_prompt", "独立场景空镜生图词")}
+            {[
+              ["dialogue", "张嘴与口型"],
+              ["camera", "人物站位与轴线"],
+              ["continuity", "动作逻辑与语速"],
+              ["timing", "两段拼接"],
+            ].map(([key, label]) =>
+              roundField("review", key, "第三轮复核 · " + label),
+            )}
           </div>
-          {(["a", "b"] as const).map((role) => (
-            <label key={role}>
-              {role === "a" ? "主角" : "配角"}三视图提示词
-              <Textarea
-                readOnly
-                value={[
-                  form[role + "_name"],
-                  form[role + "_look"],
-                  "16:9 白底真人设定图。展示同一人物的正脸特写、正面、左侧面、背面全身，以及中性、微笑、严肃、愤怒、惊讶、思考六种表情。统一五官、服装、妆发和光照。",
-                ]
-                  .filter(Boolean)
-                  .join("。")}
-              />
-            </label>
-          ))}
-          <label>
-            场景空镜提示词
-            <Textarea
-              readOnly
-              value={[
-                form.setting,
-                "同一地点的无人场景参考图，交代前中后景道具、空间关系和光源方向。",
-              ]
-                .filter(Boolean)
-                .join("。")}
-            />
-          </label>
         </details>
+        <details>
+          <summary>准备生图提示词与声线</summary>
+          <div className="scene-fields">
+            {(["a", "b"] as const).map((role) => (
+              <div key={role}>
+                <label>
+                  {role === "a" ? "主角" : "配角"}主体正向词
+                  <Textarea
+                    value={form[`${role}_look`] || ""}
+                    onChange={(e) => edit({ [role + "_look"]: e.target.value })}
+                  />
+                </label>
+                <label>
+                  {role === "a" ? "主角" : "配角"}声线描述
+                  <Textarea
+                    value={form[`${role}_voice_desc`] || ""}
+                    onChange={(e) =>
+                      edit({ [role + "_voice_desc"]: e.target.value })
+                    }
+                  />
+                </label>
+              </div>
+            ))}
+          </div>
+          {[
+            ["a", "主角三视图提示词"],
+            ["b", "配角三视图提示词"],
+            ["scene", "场景空镜提示词"],
+          ].map(([key, label]) => (
+            <div key={key}>
+              <label>
+                {label}
+                <Textarea
+                  id={"prompt-" + key}
+                  readOnly
+                  value={prompts[key] || ""}
+                />
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!prompts[key]}
+                onClick={() =>
+                  perform(() =>
+                    copyPrompt(key, document.querySelector("#prompt-" + key)),
+                  )
+                }
+              >
+                复制{label}
+              </Button>
+            </div>
+          ))}
+        </details>
+        <p className="muted">
+          配角音色在 H3
+          主力通道默认不传，防止覆盖主角音色。仅在明确勾选双音色时附带。
+        </p>
         <div className="scene-refs">
           {slots.map(([key, label, kind]) => (
             <Reference
@@ -389,12 +599,20 @@ export function SceneStudio({ ready }: { ready: boolean }) {
               assets={assets}
               disabled={busy}
               value={form.assets[key] || ""}
-              onPick={(id) => {
-                const refs = { ...form.assets };
-                if (id) refs[key] = id;
-                else delete refs[key];
-                edit({ assets: refs });
-              }}
+              locked={
+                !!form.assets[key] &&
+                form.asset_reviews?.[key]?.sha256 === form.assets[key] &&
+                form.asset_reviews[key].verified
+              }
+              onVerify={() =>
+                edit({
+                  asset_reviews: {
+                    ...form.asset_reviews,
+                    [key]: { sha256: form.assets[key], verified: true },
+                  },
+                })
+              }
+              onPick={(id) => pick(key, id)}
               onImport={() =>
                 perform(async () => {
                   const a: Asset | null = await api("scene_choose_asset", key);
@@ -403,7 +621,7 @@ export function SceneStudio({ ready }: { ready: boolean }) {
                     ...prev.filter((v) => v.asset_id !== a.asset_id),
                     a,
                   ]);
-                  edit({ assets: { ...form.assets, [key]: a.asset_id } });
+                  pick(key, a.asset_id);
                 })
               }
             />
@@ -468,6 +686,7 @@ export function SceneStudio({ ready }: { ready: boolean }) {
                   type="number"
                   min="0"
                   max="120"
+                  step="0.5"
                   aria-label={`镜头 ${i + 1} 秒数`}
                   value={s.seconds || ""}
                   placeholder="自动"
@@ -495,12 +714,37 @@ export function SceneStudio({ ready }: { ready: boolean }) {
               />
             </label>
             <label>
-              动作与衔接
+              动作与情绪
               <Input
                 value={s.action}
                 placeholder="例如 A 继续说，B 看向 A，保持闭口"
                 onChange={(e) => changeShot(i, { action: e.target.value })}
               />
+            </label>
+            {(
+              [
+                ["camera", "机位与运镜"],
+                ["lighting_blocking", "光景与站位"],
+                ["visual", "画面描述"],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key}>
+                {label}
+                <Textarea
+                  value={s[key] || ""}
+                  onChange={(e) => changeShot(i, { [key]: e.target.value })}
+                />
+              </label>
+            ))}
+            <label>
+              <input
+                type="checkbox"
+                checked={!!s.segment_break_after}
+                onChange={(e) =>
+                  changeShot(i, { segment_break_after: e.target.checked })
+                }
+              />{" "}
+              在此处分段
             </label>
           </div>
         ))}
@@ -522,12 +766,33 @@ export function SceneStudio({ ready }: { ready: boolean }) {
               第 {i + 1} 段 · 镜头{" "}
               {p.shots.map((s: any) => s.number).join("、")} · 预计 {p.seconds}{" "}
               秒
+              {p.shots.every((shot) => shot.start != null) && (
+                <small className="block">
+                  {p.shots
+                    .map(
+                      (shot) =>
+                        "镜 " +
+                        shot.number +
+                        " · " +
+                        shot.start +
+                        "–" +
+                        shot.end +
+                        " 秒",
+                    )
+                    .join(" / ")}
+                </small>
+              )}
+              {p.warnings?.map((w) => (
+                <small className="block" key={w}>
+                  {w}
+                </small>
+              ))}
             </p>
           ))
         )}
         <p className="muted">
           按每秒约 5
-          字估时，可指定镜头秒数。导出包包含三图、两份音色、制作单和分段提示词。
+          字估时，可按半秒指定镜头时长。导演切点优先，未指定时按时长上限分段。
         </p>
         <Button
           disabled={
@@ -551,6 +816,95 @@ export function SceneStudio({ ready }: { ready: boolean }) {
           <Download />
           导出制作包
         </Button>
+      </section>
+      <section>
+        <h2>H3 分段任务</h2>
+        <div className="row wrap">
+          <label>
+            分辨率{" "}
+            <select
+              aria-label="分辨率"
+              value={form.resolution}
+              onChange={(e) => edit({ resolution: e.target.value })}
+            >
+              {["480P", "768P", "1080P"].map((v) => (
+                <option key={v}>{v}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={form.use_context_ir}
+              onChange={(e) => edit({ use_context_ir: e.target.checked })}
+            />{" "}
+            Context-IR
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={!!form.include_b_audio}
+              onChange={(e) => edit({ include_b_audio: e.target.checked })}
+            />{" "}
+            附带配角音色
+          </label>
+        </div>
+        <div className="row wrap">
+          <Button
+            variant="outline"
+            disabled={!complete || !plan.length}
+            onClick={() =>
+              perform(async () => {
+                setPreview(
+                  await api("scene_queue_preview", form, {
+                    include_b_audio: !!form.include_b_audio,
+                  }),
+                );
+              })
+            }
+          >
+            预览分段任务与绑定
+          </Button>
+          <Button
+            disabled={!complete || !plan.length}
+            onClick={() =>
+              perform(async () => {
+                const saved = dirty || !form.id ? await save() : form;
+                const result = await api("scene_enqueue", saved.id, {
+                  revision: saved.revision,
+                  include_b_audio: !!saved.include_b_audio,
+                });
+                onEnqueued(result.batch_id);
+              })
+            }
+          >
+            送入生成队列（去确认费用）
+          </Button>
+        </div>
+        {preview && (
+          <div>
+            <strong>预计共 {preview.total_credits} 积分</strong>
+            {preview.warnings.map((w) => (
+              <p key={w}>{w}</p>
+            ))}
+            {preview.segments.map((part, i) => (
+              <details key={i} open>
+                <summary>
+                  第 {i + 1} 段 · {part.duration} 秒 · 预计{" "}
+                  {part.estimated_credits} 积分
+                </summary>
+                {part.references.map((r) => (
+                  <p key={r.role} className="scene-file">
+                    {r.token} · {r.role} · {r.path}
+                    <br />
+                    SHA-256 {r.sha256}
+                  </p>
+                ))}
+                <pre className="task-prompt-full">{part.bound_prompt}</pre>
+              </details>
+            ))}
+          </div>
+        )}
       </section>
     </fieldset>
   );

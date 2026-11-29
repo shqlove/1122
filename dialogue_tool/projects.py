@@ -104,9 +104,12 @@ class ProjectRepository:
         return project
 
     def save(self, project: dict):
+        self.save_many([project])
+
+    def save_many(self, projects):
         with self.lock, self._connection() as db:
-            db.execute('INSERT INTO projects(id,document) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document,updated=CURRENT_TIMESTAMP',
-                       (project['id'], json.dumps(project, ensure_ascii=False)))
+            db.executemany('INSERT INTO projects(id,document) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET document=excluded.document,updated=CURRENT_TIMESTAMP',
+                           [(p['id'], json.dumps(p, ensure_ascii=False)) for p in projects])
 
     def get(self, identifier: str) -> dict:
         with self.lock, self._connection() as db:

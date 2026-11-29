@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 
 const h3 = {model:'MiniMax-H3', label:'MiniMax H3', min:4, max:30,
   ratios:['adaptive','21:9','16:9','4:3','1:1','3:4','9:16'], resolutions:['480P','768P','1080P','2K','4K']};
-const names: any = {preparing:'正在准备 / 报价',needs_review:'待检查参考图',awaiting_approval:'待确认费用',
+const names: any = {preparing:'正在准备 / 报价',needs_review:'待核对素材',awaiting_approval:'待确认费用',
   submitting:'提交中',tracking:'跟踪原任务',downloaded:'分段已下载',downloading:'正在下载',assembling:'正在合并',retry_wait:'自动重试中',attention:'需处理',canceled:'已移除'};
 const providerName = (provider:string) => provider==='compshare'?'优云智算 H3':'即梦';
 const quoteSnapshot = (row:any) => ({job_id:row.id,card_id:row.card.id,ceiling:row.card.ceiling,
@@ -86,7 +86,7 @@ const withSpeech = (prompt:string,value:string) => {const m=speechMatch(prompt);
 const dateLabel = (value:any) => value?new Date(typeof value==='number'?value*1000:value).toLocaleDateString('zh-CN'):'';
 const batchOf = (r:any) => r.creation_id || r.batch_id;
 
-function VideoCard({parts,onEdit,onRemove,onRetry,onOpenRaw,pending}:any) {
+function VideoCard({parts,onReview,onEdit,onRemove,onRetry,onOpenRaw,pending}:any) {
   const row=parts[0], unsubmitted=parts.every((r:any)=>!r.submit_id && !r.task_id && !r.busy && ['preparing','needs_review','attention','awaiting_approval'].includes(r.phase));
   const [mediaError,setMediaError]=useState('');
   const delivery=parts.find((r:any)=>r.complete_ready && r.complete_url);
@@ -101,6 +101,7 @@ function VideoCard({parts,onEdit,onRemove,onRetry,onOpenRaw,pending}:any) {
     {parts.map((r:any)=><section className="video-segment" key={r.id}>
       <div className="row between"><strong>第 {r.part} 段</strong><span>{names[r.phase] || r.phase}{r.queued?' · 排队中':''}{r.card && !r.submit_id?` · ${r.card.ceiling} 积分`:''}</span></div>
       <VideoProgress row={r}/>
+      {r.scene_sheet_id && r.phase==='needs_review' && <Button size="sm" variant="outline" disabled={pending || r.busy} onClick={()=>onReview(r.id)}>已核对此段图片与音色，继续报价</Button>}
       <p className="video-dialogue">{speech(r.prompt) || r.prompt}</p>
       {(r.error || r.task_error) && <p className={r.phase==='retry_wait'?'notice':'notice error'}>{r.error || (typeof r.task_error==='string'?r.task_error:JSON.stringify(r.task_error))}</p>}
       {(r.card?.warnings || []).map((w:any,i:number)=><p className="notice" key={i}>{typeof w==='string'?w:w.message}</p>)}
@@ -160,7 +161,7 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
         {totals.map(t=><p key={t.provider}>{providerName(t.provider)}：本批已报价 <strong>{t.total} 积分上限</strong> · 可用 {t.balance}</p>)}
         {outstanding.length>ready.length && <p>还有 {outstanding.length-ready.length} 段待完成准备，全部就绪后核对费用。</p>}
         {!complete && <p className="notice error">分段记录不完整，请先处理缺失分段。</p>}
-        {current.some(r=>r.phase==='needs_review') && <p className="notice">旧草稿的图片尚未通过检查，请“修改本组草稿”后重新准备；Agent 会检查来源图片。</p>}
+        {current.some(r=>r.phase==='needs_review' && !r.scene_sheet_id) && <p className="notice">旧草稿的图片尚未通过检查，请“修改本组草稿”后重新准备；Agent 会检查来源图片。</p>}
         {!!creationState.result?.items.some((r:any)=>r.status!=='created') && <div className="notice error">{creationState.result.items.filter((r:any)=>r.status!=='created').map((r:any)=><p key={JSON.stringify(r)}>{scopeLabel(r)}：{r.message}</p>)}<Button variant="outline" onClick={newBatch}>处理未完成的图片组</Button></div>}
         {!current.length && <p className="muted">本批暂无可提交任务；记录已移除或仍在读取，可刷新或新建批次。</p>}
         <div className="row wrap">{!!outstanding.length && <Button disabled={!canReview || pending || adding} onClick={()=>setApproval(ready.map(quoteSnapshot))}>核对本批费用{totals.length?` · ${totalLabel(totals)}`:''}</Button>}<Button variant="outline" disabled={pending} onClick={()=>refresh()}>刷新记录</Button>
@@ -169,7 +170,7 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
         <p className="muted">仅包含本批图片组。每组分段按顺序生成并合并；进度和历史保存在“我的任务”。</p>
       </section>
       {jobsError && <p className="notice error" role="alert">任务状态读取失败：{jobsError}。刷新成功前不可提交。</p>}
-      {videos.map(parts=><VideoCard key={parts[0].batch_id || parts[0].id} parts={parts} pending={pending} onOpenRaw={onOpenRaw} onRetry={(id:string)=>run(async()=>{await api('workbench_video_refresh',id);})} onEdit={edit} onRemove={(id:string)=>run(async()=>{await api('workbench_video_draft',id,'remove');})}/>)}
+      {videos.map(parts=><VideoCard key={parts[0].batch_id || parts[0].id} parts={parts} pending={pending} onOpenRaw={onOpenRaw} onRetry={(id:string)=>run(async()=>{await api('workbench_video_refresh',id);})} onReview={(id:string)=>run(async()=>{await api('workbench_video_review',id);})} onEdit={parts[0].scene_sheet_id ? undefined : edit} onRemove={(id:string)=>run(async()=>{await api('workbench_video_draft',id,'remove');})}/>)}
     </> : <>
       <Card><CardContent><h3>1. 选择图片组</h3>
         <div className="row wrap"><label className="source-select">素材来源<select aria-label="素材来源" value={pid} disabled={adding} onChange={e=>setPid(e.target.value)}><option value="" disabled>选择素材项目</option>{sources.map(p=><option key={p.id} value={p.id}>{p.name} · {dateLabel(p.created_at)} · {p.groups.length} 组 · {p.id.slice(0,6)}</option>)}</select></label><Button size="sm" variant="outline" disabled={sourcesLoading} onClick={loadSources}>刷新素材来源</Button></div>

@@ -819,3 +819,84 @@ def test_batch_approval_concurrent_double_click_submits_each_job_once(queue, mon
         gate.set()
     wait_for_queue(q)
     assert Counter(calls) == Counter(c['job_id'] for c in cards)
+
+
+def test_scene_sheet_preview_freeze_review_and_resume(queue, monkeypatch, tmp_path):
+    import wave
+    from dialogue_tool.compshare import H3Client
+    from dialogue_tool.scene_sheet import SceneSheets
+    q, old = queue
+    store = SceneSheets(tmp_path)
+    draft = store.save(dict(name='双人分镜', a_name='甲', b_name='乙', setting='办公室',
+                            revision=0, shots=[
+                                dict(speaker='A', focus='A', seconds=12.5, text='第一段对白', segment_break_after=True),
+                                dict(speaker='B', focus='B', seconds=14, text='第二段对白')]))
+    for key, color in [('a_image','red'),('b_image','green'),('scene_image','blue')]:
+        path = tmp_path / (key + '.png')
+        Image.new('RGB',(640,480),color).save(path)
+        store.import_file(key, path, q.source.config, draft['id'])
+    voice = tmp_path / 'voice.wav'
+    with wave.open(str(voice),'wb') as audio:
+        audio.setparams((1,2,8000,0,'NONE','not compressed'))
+        audio.writeframes(bytes(16000) + bytes((0, 18, 0, 238)) * 8000 + bytes(16000))
+    record = store.import_file('a_audio', voice, q.source.config, draft['id'])
+    assert 1.9 < record['speech_seconds'] < 2.1 and record['warnings']
+    assert record['leading_silence'] == pytest.approx(1, abs=.02)
+    assert record['trailing_silence'] == pytest.approx(1, abs=.02)
+    draft = store.load(draft['id'])
+    draft['asset_reviews'] = {k: {'sha256': v, 'verified':True} for k,v in draft['assets'].items()}
+    draft = store.save(draft)
+    calls = []
+    def provider(self, method, path, *args, **kwargs):
+        assert (method,path) == ('GET','query/point_usage_summary')
+        calls.append(path)
+        return {'available_points': 200}
+    monkeypatch.setattr(H3Client, 'request', provider)
+    preview = q.preview_scene_sheet(store, draft, {})
+    assert not calls and not q.rows()
+    assert preview['total_credits'] == 145
+    with pytest.raises(ValueError, match='B音色'):
+        q.preview_scene_sheet(store,draft,{'include_b_audio':True})
+    created = q.create_from_scene_sheet(store, draft, {})
+    jobs = created['job_ids']
+    assert len(jobs) == 2 and q.source.projects.get(old['id']) == old
+    for i,jid in enumerate(jobs):
+        part = preview['segments'][i]
+        job = q.service.projects.get(jid)
+        assert job['video_job']['part'] == i+1 and job['video_job']['part_count'] == 2
+        assert job['generation']['duration'] == [13,14][i]
+        payload, _ = q.api.flow.h3.inputs(job, job['groups'][0])
+        body = q.api.flow.h3.body(payload)
+        assert [r['token'] for r in part['references']] == ['<Picture 1>','<Picture 2>','<Audio 1>','<Picture 3>']
+        assert body['content'][0]['text'] == part['bound_prompt'] == payload['bound_prompt']
+        assert ['第一段对白','第二段对白'][i] in part['bound_prompt']
+        assert sum(c['type']=='image_url' for c in body['content']) == 3
+        assert sum(c['type']=='audio_url' for c in body['content']) == 1
+        assert all(Path(r['path']).parent == Path(job['directory']) for r in payload['references'])
+        q._prepare(jid)
+        saved = q.service.projects.get(jid)
+        assert saved['queue_state']['phase'] == 'awaiting_approval'
+        assert saved['generation']['pending_approval']['ceiling'] == part['estimated_credits']
+    resumed = VideoQueue(q.source)
+    try:
+        resumed.resume()
+        assert all(r['phase']=='awaiting_approval' and not r['submit_id'] for r in resumed.rows())
+        assert len(calls) == 2
+    finally:
+        resumed.stop.set()
+    store.import_file('a_image', tmp_path / 'b_image.png', q.source.config, draft['id'])
+    changed = store.load(draft['id'])
+    assert 'a_image' not in changed['asset_reviews']
+    new = q.create_from_scene_sheet(store, changed, {})['job_ids'][0]
+    q._prepare(new)
+    assert q.service.projects.get(new)['queue_state']['phase'] == 'needs_review'
+    q.review(new)
+    q._prepare(new)
+    assert q.service.projects.get(new)['queue_state']['phase'] == 'awaiting_approval'
+    frozen = q.service.projects.get(new)
+    Image.new('RGB',(640,480),'white').save(frozen['groups'][0]['repaired_a'])
+    with pytest.raises(ValueError, match='固化素材发生变化'):
+        q._prepare(new)
+    Path(record['path']).write_bytes(b'changed')
+    with pytest.raises(ValueError, match='文件已变化'):
+        q.preview_scene_sheet(store, changed, {})

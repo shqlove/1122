@@ -85,18 +85,21 @@ function Poster({ item }: any) {
     </span>
   );
 }
-const pages = [
-  ["overview", "图片组总览", Images],
+const mainPages = [
   ["scenes", "双人场景制作", Clapperboard],
   ["generate", "视频生成", Clapperboard],
   ["tasks", "我的任务", Clock],
   ["raw", "原片库", Film],
   ["post", "后期制作", AudioLines],
   ["library", "成片库", Library],
-  ["projects", "导入与拆解", FolderOpen],
-  ["groups", "来源图片组", FolderOpen],
   ["skills", "技能大全", Wrench],
 ] as const;
+const legacyPages = [
+  ["overview", "图片组总览", Images],
+  ["projects", "导入与拆解", FolderOpen],
+  ["groups", "来源图片组", FolderOpen],
+] as const;
+const pages = [...mainPages, ...legacyPages];
 const statusNames: any = {
   downloaded: "已下载",
   complete: "已导出",
@@ -236,7 +239,7 @@ export default function App() {
   const [state, setState] = useState<any>({ projects: [] }),
     [lib, setLib] = useState<any>({ items: [], projects: [], runs: [] }),
     [agent, setAgent] = useState<any>({ messages: [] }),
-    [page, setPage] = useState("overview"),
+    [page, setPage] = useState("scenes"),
     [panel, setPanel] = useState(false),
     [notice, setNotice] = useState(""),
     [working, setWorking] = useState(false),
@@ -367,6 +370,19 @@ export default function App() {
   const playbackPublication = media?.kind === "post"
     ? lib.items.find((item: any) => item.id === media.id)?.publication ?? media.publication
     : undefined;
+  function navButton([id, label, Icon]: typeof pages[number]) {
+    return (
+      <button key={id} data-page={id} className={page === id ? "nav-item active" : "nav-item"}
+        onClick={() => {
+          if (id === "overview" || id === "raw") {
+            setOverview((v:any) => ({...v, tab:id === "raw" ? "videos" : "groups", filter:"all"}));
+          }
+          setPage(id);
+        }}>
+        <Icon size={19} />{label}
+      </button>
+    );
+  }
   return (
     <Context.Provider value={value}>
       <div className="app-shell">
@@ -381,18 +397,11 @@ export default function App() {
           </div>
           <div className="nav-label">创作空间</div>
           <nav>
-            {pages.map(([id, label, Icon], i) => (
-              <button
-                key={id}
-                data-page={id}
-                className={page === id ? "nav-item active" : "nav-item"}
-                onClick={() => {if(id==="overview" || id==="raw")setOverview((v:any)=>({...v,tab:id==="raw"?"videos":"groups",filter:"all"}));setPage(id);}}
-              >
-                <Icon size={19} />
-                {label}
-
-              </button>
-            ))}
+            {mainPages.map(navButton)}
+            <details className="legacy-nav">
+              <summary>旧版剧集拆解（备用）</summary>
+              {legacyPages.map(navButton)}
+            </details>
           </nav>
           <div className="sidebar-bottom">
             <div className="local-card">
@@ -458,7 +467,7 @@ export default function App() {
                   {
                     {
                       overview: "跨来源筛选图片组，确认素材并批量生成。",
-                      scenes: "编排双人对话，核对人物、场景和音色后导出制作包。",
+                      scenes: "编排双人对话，检查分镜和音色绑定，送入队列后核对费用。",
                       raw: "检查完整原片，批量选择后开始后期。",
                       projects:
                         "从一段素材开始，让每一组对话都有完整的制作记录。",
@@ -497,7 +506,7 @@ export default function App() {
               {["overview", "raw"].includes(page) ? (
                 <Overview />
               ) : page === "scenes" ? (
-                <SceneStudio ready={ready}/>
+                <SceneStudio ready={ready} onEnqueued={(id) => {resumeVideoBatch(id); setPage("generate");}}/>
               ) : page === "projects" ? (
                 <Projects />
               ) : page === "groups" ? (

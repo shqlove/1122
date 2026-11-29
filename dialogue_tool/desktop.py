@@ -25,7 +25,7 @@ from .settings import ROOT, settings
 from .project_run import analysis_running, workflow_lock
 from .assets import catalog, import_asset
 from .workbench import WorkbenchMixin
-from .scene_sheet import SLOTS, SceneSheets, plan_segments
+from .scene_sheet import SLOTS, SceneSheets, image_prompts, plan_segments
 
 
 def project_write(method):
@@ -86,7 +86,7 @@ class DesktopAPI(WorkbenchMixin):
 
     def scene_state(self):
         store = self._scene_store()
-        assets = [{k: a[k] for k in ('asset_id', 'kind', 'name', 'duration')} for a in catalog(store.assets)]
+        assets = store.asset_catalog(self._service.config)
         return {'sheets': store.sheets(), 'assets': assets}
 
     def scene_save(self, sheet):
@@ -94,6 +94,24 @@ class DesktopAPI(WorkbenchMixin):
 
     def scene_plan(self, sheet):
         return plan_segments(sheet)
+
+    def scene_image_prompts(self, sheet):
+        return image_prompts(sheet)
+
+    def scene_queue_preview(self, sheet, options):
+        return self._video_jobs().preview_scene_sheet(self._scene_store(), sheet, options)
+
+    def scene_enqueue(self, sheet_id, options):
+        store = self._scene_store()
+        with workflow_lock(store.folder):
+            sheet = store.load(sheet_id)
+            if options.get('revision', sheet['revision']) != sheet['revision']:
+                raise ValueError('制作单已变化，请重新载入')
+            return self._video_jobs().create_from_scene_sheet(store, sheet, options)
+
+    def scene_import_file(self, slot, file_path, sheet_id=None):
+        asset = self._scene_store().import_file(slot, file_path, self._service.config, sheet_id)
+        return {k: v for k, v in asset.items() if k != 'path'}
 
     def scene_choose_asset(self, slot):
         import webview
@@ -105,10 +123,7 @@ class DesktopAPI(WorkbenchMixin):
             return None
         if kind == 'image' and Path(picked[0]).suffix.lower() not in IMAGES:
             raise ValueError('请选择人物或场景图片')
-        store = self._scene_store()
-        with workflow_lock(store.folder):
-            a = import_asset(picked[0], store.assets, self._service.config, voice=(kind == 'audio'))
-        return {k: a[k] for k in ('asset_id', 'kind', 'name', 'duration')}
+        return self.scene_import_file(slot, picked[0])
 
     def scene_preview(self, asset_id):
         from .media_server import MediaServer
