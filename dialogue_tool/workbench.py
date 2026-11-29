@@ -20,6 +20,7 @@ import uuid
 from .settings import ROOT
 
 _post_launch_lock = threading.RLock()
+BRIDGE_KINDS = ('assembly', 'external', 'repair', 'upscale')
 
 
 def read_json(path):
@@ -316,9 +317,15 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     if project['id'] == item['project_id']:
                         project['generated'] += int(item['status'] == 'downloaded')
                         project['running'] += int(item['status'] in ('running', 'submitted', 'submission_unknown', 'submitting', 'tracking'))
+        from .scene_qc import library_versions
+        items.extend(library_versions(self._service.projects.root))
         review_path = self._service.projects.root / 'workbench-reviews.json'
         reviews = read_json(review_path) if review_path.exists() else {}
         assembly_sources = {i['sha256']: i for i in items if i['kind'] == 'assembly' and i.get('sha256')}
+        source_ids = {item['id']: item for item in items}
+        for item in items:
+            if item['kind'] in BRIDGE_KINDS and item.get('sha256'):
+                assembly_sources.setdefault(item['sha256'], item)
         from .publication_history import PublicationHistory
         manifests = [manifest for _, manifest in self._post_manifests()]
         lineages = {job['outputSha256']: job['sourceSha256'] for manifest in manifests
@@ -326,8 +333,9 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         publications = PublicationHistory(self._service.projects.root, lineages=lineages)
         for manifest in manifests:
             for job in manifest.get('jobs', []):
-                parent = source_links.get(str(Path(job['source']).resolve()).casefold()) or assembly_sources.get(job.get('sourceSha256'), {})
                 linkage = job.get('workbench', {})
+                parent = (source_ids.get(linkage.get('item_id')) or source_links.get(str(Path(job['source']).resolve()).casefold())
+                          or assembly_sources.get(job.get('sourceSha256'), {}))
                 key = f"post:{manifest['id']}:{job['id']}"
                 quality = job.get('quality', {})
                 review = reviews.get(key, {})
@@ -337,7 +345,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     stat = output.stat() if output.is_file() else None
                     accepted = bool(stat and review.get('file_size') == stat.st_size and review.get('mtime_ns') == stat.st_mtime_ns)
                 items.append({'id': key, 'kind': 'post', 'project_id': parent.get('project_id') or linkage.get('project_id'),
-                              'label': '完整拼接 · 后期' if parent.get('kind') == 'assembly' else None,
+                              'label': (parent['label'] + ' · 后期') if parent.get('kind') in BRIDGE_KINDS else None,
                               'project_name': parent.get('project_name') or Path(manifest['batch']).name,
                               'group_id': parent.get('group_id') or linkage.get('group_id'), 'group_number': parent.get('group_number') or
                               int((re.search(r'第(\d+)组', Path(job['source']).name) or [None, '0'])[1]),
@@ -530,7 +538,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         from .media_server import MediaServer
         if not hasattr(self, '_media_server'):
             self._media_server = MediaServer()
-        return {'url': self._media_server.register(item['path']), 'path': item['path']}
+        path = item.get('preview_path') or item['path']
+        return {'url': self._media_server.register(path), 'path': item['path']}
 
     def workbench_reveal(self, item_id):
         path = Path(self._library_item(item_id).get('path') or '').resolve()
@@ -603,8 +612,10 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                 item = known[key]
                 if item.get('trashed'):
                     raise ValueError('所选视频已移入回收站，请先恢复')
+                if item.get('has_audio') is False:
+                    raise ValueError('所选原片没有音轨，无法进入对白后期')
                 source = item.get('source_path') if item['kind'] == 'post' else item.get('archive_path')
-                if item['kind'] == 'assembly' and item.get('available'):
+                if item['kind'] in BRIDGE_KINDS and item.get('available'):
                     from .video_archive import digest
                     import shutil
                     original = Path(item['path'])
@@ -612,11 +623,22 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     if not item.get('sha256') or checksum != item['sha256']:
                         raise ValueError('拼接视频已变化，请先重新核对')
                     archive = allowed / '工作台拼接原片' / item['project_id'] / ('第00组_优云智算H3_完整拼接_' + checksum[:16] + '.mp4')
+                    if not archive.resolve().is_relative_to((allowed / '工作台拼接原片').resolve()) or not archive.resolve().is_relative_to(allowed):
+                        raise ValueError('原片归档目录无效')
                     archive.parent.mkdir(parents=True, exist_ok=True)
-                    if not archive.exists():
-                        shutil.copy2(original, archive)
-                    if digest(archive) != checksum:
-                        raise ValueError('拼接原片归档校验失败')
+                    from .project_run import workflow_lock
+                    with workflow_lock(self._service.projects.root):
+                        if not archive.exists():
+                            temp = archive.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+                            try:
+                                shutil.copy2(original, temp)
+                                if digest(temp) != checksum:
+                                    raise ValueError('归档期间原片已变化')
+                                temp.replace(archive)
+                            finally:
+                                temp.unlink(missing_ok=True)
+                        if digest(archive) != checksum:
+                            raise ValueError('拼接原片归档校验失败')
                     source = str(archive)
                 if not source or not Path(source).is_file() or not Path(source).resolve().is_relative_to(allowed):
                     raise ValueError('所选视频尚未归档或原片已移动，请先完成下载归档')

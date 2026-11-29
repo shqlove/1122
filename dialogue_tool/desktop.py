@@ -84,6 +84,82 @@ class DesktopAPI(WorkbenchMixin):
     def _scene_store(self):
         return SceneSheets(self._service.projects.root)
 
+    def _qc(self):
+        from .scene_qc import SceneQC
+        return SceneQC(self._service.projects.root, self._service.config)
+
+    def _qc_target(self, target_id):
+        return self._qc().target(self._library_item(target_id))
+
+    def _repair(self):
+        from .audio_repair import AudioRepair
+        return AudioRepair(self._qc(), self._qc_target)
+
+    def qc_state(self, target_id):
+        from .upscale import PROVIDERS
+        qc = self._qc()
+        items = self.workbench_library()['items']
+        by_id = {i['id']: i for i in items}
+        if target_id not in by_id:
+            raise ValueError('素材记录已变化，请刷新')
+        target = qc.target(by_id[target_id])
+        ancestor = target
+        while ancestor.get('parent_id') in by_id:
+            ancestor = by_id[ancestor['parent_id']]
+        parts = sorted((i for i in items if i.get('assembly_id') == ancestor['id']),
+                       key=lambda i: (i.get('segment') or {}).get('index', 0))
+        seams, offset = [], 0
+        for part in parts[:-1]:
+            if not part.get('available'):
+                break
+            offset += float(probe(Path(part['path']), self._service.config['ffprobe'])['format']['duration'])
+            if offset < target['duration']:
+                seams.append(offset)
+        sheets = self._scene_store().sheets() if (qc.root / 'scene-sheets').is_dir() else []
+        return {'target': target, 'record': qc.record(target), 'seams': seams, 'pending_repairs': self._repair().pending(target),
+                'sheets': [{'id': s['id'], 'name': s['name']} for s in sheets],
+                'providers': [p.status(self._service.config) for p in PROVIDERS.values()]}
+
+    def qc_save(self, target_id, record):
+        return self._qc().save(self._qc_target(target_id), record)
+
+    def qc_initialize_lines(self, target_id, sheet_id):
+        return self._qc().skeleton(self._qc_target(target_id), sheet_id)
+
+    def qc_transcribe(self, target_id):
+        return self._qc().transcribe(self._qc_target(target_id))
+
+    def qc_extract_frames(self, target_id, timestamps):
+        from .media_server import MediaServer
+        frames = self._qc().frames(self._qc_target(target_id), timestamps)
+        with self.lock:
+            if not hasattr(self, '_media_server'):
+                self._media_server = MediaServer()
+            return [{'seconds': t, 'url': self._media_server.register(p)} for t, p in frames]
+
+    def repair_audio_quote(self, target_id, start, end, text, ref_source, emotion=''):
+        return self._repair().quote(target_id, start, end, text, ref_source, emotion)
+
+    def repair_audio_apply(self, quote_id, approved_ceiling):
+        return self._repair().apply(quote_id, approved_ceiling)
+
+    def _choose_qc_video(self):
+        import webview
+        picked = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                  file_types=('MP4 视频 (*.mp4)',))
+        return picked[0] if picked else None
+
+    def qc_import_external(self):
+        path = self._choose_qc_video()
+        return self._qc().external(path) if path else None
+
+    def register_upscaled_video(self, target_id, file_path):
+        return self._qc().upscale(self._qc_target(target_id), file_path)
+
+    def qc_import_upscaled(self, target_id):
+        path = self._choose_qc_video()
+        return self.register_upscaled_video(target_id, path) if path else None
+
     def scene_state(self):
         store = self._scene_store()
         assets = store.asset_catalog(self._service.config)

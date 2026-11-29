@@ -96,6 +96,27 @@ const assert = require("node:assert/strict");
             (_, name) =>
             async (...args) => {
               window.__calls.push([name, ...args]);
+              if (name === "qc_import_external") {
+                const external = {id:"qc-external",kind:"external",project_id:"external-test",project_name:"第四课试片",
+                  label:"外部原片",status:"downloaded",available:true,duration:6,resolution:"96×64"};
+                items.push(external);
+                return external;
+              }
+              if (name === "qc_state") return {target:items.find(v => v.id === args[0]), sheets:[], seams:[3],
+                providers:[], pending_repairs:[], record:window.__qcRecord || {target_id:args[0],status:"pending", revision:0,
+                  lines:[],voice_conclusion:"pending",lines_conclusion:"pending",lips_conclusion:"pending",splice_conclusion:"pending"}};
+              if (name === "qc_save") return window.__qcRecord = {...args[1], revision:args[1].revision+1};
+              if (name === "qc_transcribe") return window.__qcRecord = {...window.__qcRecord, asr:{text:"听我说"},
+                diff:[{op:"replace", expected:"他", actual:"我"}]};
+              if (name === "qc_extract_frames") return args[1].map(seconds => ({seconds,url:"about:blank"}));
+              if (name === "repair_audio_quote") return {quote_id:"qc-quote",credits:0.3};
+              if (name === "repair_audio_apply" || name === "qc_import_upscaled") {
+                const repair = name === "repair_audio_apply";
+                const version = {...items.find(v => v.id === "qc-external"), parent_id:"qc-external",
+                  id:repair?"qc-repair":"qc-upscale", kind:repair?"repair":"upscale", label:repair?"外部原片 · 局部修音":"外部原片 · 超清"};
+                items.push(version);
+                return version;
+              }
               if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:[]};
               if(name === "scene_image_prompts") return {a:"主角三视图",b:"配角三视图",scene:"无人空镜"};
               if(name === "scene_choose_asset") {
@@ -1095,6 +1116,39 @@ const assert = require("node:assert/strict");
   assert.equal(sceneCalls.find(c=>c[0]==='scene_enqueue')[2].include_b_audio,false);
   assert.ok(!sceneCalls.some(c=>c[0]==='workbench_video_approve'));
   console.log('PASS: scene asset locks, half-second shots, one-audio preview and enqueue without approval');
+  await page.getByRole('button', {name:'原片库', exact:true}).click();
+  const qcStart = await page.evaluate(() => window.__calls.length);
+  await page.getByRole('button', {name:'导入外部原片做质检'}).click();
+  const qc = page.getByRole('dialog');
+  await qc.getByRole('heading', {name:'逐句复核台账'}).waitFor();
+  await qc.getByRole('button', {name:'接头 3.00 秒'}).click();
+  await qc.getByText('2.50 秒',{exact:true}).waitFor();
+  await qc.getByRole('button', {name:'新增一句'}).click();
+  await qc.getByLabel('选定台词',{exact:true}).fill('听他说');
+  await qc.getByLabel('逐句结论').selectOption('repair_audio');
+  await qc.getByLabel('整体质检').selectOption('approved');
+  await qc.getByRole('button', {name:'保存质检台账'}).click();
+  await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
+  await qc.getByText('本句报价 0.3 积分').waitFor();
+  const beforeApproval = await page.evaluate(n => window.__calls.slice(n).map(c => c[0]), qcStart);
+  assert.equal(beforeApproval.filter(n => n === 'repair_audio_quote').length, 1);
+  assert.ok(!beforeApproval.some(n => ['repair_audio_apply','qc_transcribe','workbench_start_post'].includes(n)));
+  await qc.getByLabel('情绪（选填）').fill('冷静');
+  assert.equal(await qc.getByRole('button', {name:'确认 0.3 积分并执行修音'}).count(), 0);
+  await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
+  await qc.getByRole('button', {name:'确认 0.3 积分并执行修音'}).click();
+  await qc.getByText('外部原片 · 局部修音 · 与上方父版本对比').waitFor();
+  await qc.getByRole('button', {name:'识别当前原片并核对台词'}).click();
+  await qc.locator('ins').filter({hasText:/^我$/}).waitFor();
+  await qc.getByRole('button', {name:'② 回填高清版'}).click();
+  await qc.getByText('外部原片 · 超清 · 与上方父版本对比').waitFor();
+  await qc.getByRole('button', {name:'③ 送后期加字幕与 BGM'}).click();
+  const qcCalls = await page.evaluate(n => window.__calls.slice(n), qcStart);
+  assert.deepEqual(qcCalls.filter(c => c[0] === 'repair_audio_apply'), [['repair_audio_apply','qc-quote',0.3]]);
+  assert.equal(qcCalls.filter(c => c[0] === 'qc_transcribe').length, 1);
+  assert.equal(qcCalls.filter(c => c[0] === 'workbench_start_post').length, 0);
+  assert.deepEqual(errors, []);
+  console.log('PASS: external QC, frame offsets, manual ASR, quote invalidation, explicit repair approval and Wink handoff');
   await browser.close();
 })().catch(async (e) => {
   console.error(e);

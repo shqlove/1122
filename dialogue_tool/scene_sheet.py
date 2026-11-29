@@ -127,6 +127,7 @@ def render_h3_segments(sheet, include_b_audio=False):
     voice_a = '严格绑定 @音色，保持原声的音高、语速、口音和质感。' + sheet.get('a_voice_desc', '')
     voice_b = ('严格绑定 @配角音色。' if include_b_audio else
                '绝对不能使用 @音色，必须使用与主角截然不同的对比声线。') + (sheet.get('b_voice_desc') or '年轻、明亮清晰，与主角区分。')
+    anchors = {'A': '（@音色 声线）', 'B': '（@配角音色 声线）' if include_b_audio else '（非 @音色 对比声线）'}
     director = sheet.get('rounds', {}).get('director', {})
     for part in parts:
         lines = [f"{sheet.get('ratio', '4:3')} 真人电影同期对话。@男主 {names['A']}，@聆听者 {names['B']}，分别锁定各自三视图的脸、服装与发型。",
@@ -141,7 +142,7 @@ def render_h3_segments(sheet, include_b_audio=False):
                          (f" · 仅 {who} 说" if shot['text'].strip() else ' · 无台词反应'))
             lines.extend(shot.get(k, '') for k in ('camera', 'lighting_blocking', 'action', 'visual'))
             if shot['text'].strip():
-                lines.append(f"{names[who]}正脸可见，明显张嘴说话，{voice_a if who == 'A' else voice_b} {names[who]}：“{shot['text']}” "
+                lines.append(f"{names[who]}正脸可见，明显张嘴说话，{anchors[who]} {names[who]}：“{shot['text']}” "
                              f"口型精准同步，{other}闭唇，句末收口。")
             else:
                 lines.append('两人闭唇，无对白。')
@@ -162,13 +163,16 @@ def audio_quality(path, config):
     if result.returncode:
         raise ValueError('无法检测音频静音：' + result.stderr[-300:])
     intervals = []
-    start = 0
+    start = None
     for event, value in re.findall(r'silence_(start|end):\s*([\d.eE+-]+)', result.stderr):
         at = max(0, min(duration, float(value)))
         if event == 'start':
             start = at
-        else:
+        elif start is not None:
             intervals.append((start, at))
+            start = None
+    if start is not None:
+        intervals.append((start, duration))
     effective = max(0, duration - sum(b - a for a, b in intervals))
     return {'duration': duration, 'speech_seconds': round(effective, 3),
             'leading_silence': intervals[0][1] if intervals and intervals[0][0] < .01 else 0,
@@ -197,6 +201,11 @@ class SceneSheets:
             revision = old.get('revision', 0)
             if revision != data['revision'] or (data.get('id') and not old):
                 raise ValueError('制作单已在其他窗口更改，请重新载入')
+            if old:
+                from .workbench import save_json
+                snapshot = self.folder / 'revisions' / key / f'{revision}.json'
+                if not snapshot.exists():
+                    save_json(snapshot, old)
             saved = {**data, 'id': key, 'revision': revision + 1}
             temp = target.with_suffix('.tmp')
             temp.write_text(json.dumps(saved, ensure_ascii=False, indent=2), 'utf8')
@@ -207,6 +216,16 @@ class SceneSheets:
         if not isinstance(sheet_id, str) or not re.fullmatch('[0-9a-f]{32}', sheet_id):
             raise ValueError('制作单编号无效')
         return normalize_sheet(json.loads((self.folder / (sheet_id + '.json')).read_text('utf8')))
+
+    def at_revision(self, sheet_id, revision=None):
+        sheet = self.load(sheet_id)
+        if revision is None or sheet['revision'] == revision:
+            return sheet
+        if type(revision) is int:
+            snapshot = self.folder / 'revisions' / sheet_id / f'{revision}.json'
+            if snapshot.is_file():
+                return normalize_sheet(json.loads(snapshot.read_text('utf8')))
+        raise ValueError('制作单版本已变化，缺少该次历史分镜，请按原片复核')
 
     def import_file(self, slot, file_path, config, sheet_id=None):
         label, kind = SLOTS[slot]

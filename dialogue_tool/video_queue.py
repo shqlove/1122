@@ -626,6 +626,7 @@ class VideoQueue:
                     links.update({part['group_id']: key for part in plan['parts']})
                 items.append({'id':key, 'kind':'assembly', 'project_id':meta['source_project_id'], 'project_name':meta['source_project_name'],
                     'group_id':meta['source_group_id'], 'group_ids':[meta['source_group_id']], 'group_number':meta['group_number'],
+                    'scene_sheet_id':meta.get('scene_sheet_id'), 'sheet_revision':meta.get('sheet_revision'),
                     'label':'完整拼接', 'status':'downloaded', 'path':out['output'], 'available':Path(out['output']).is_file(),
                     **plan['config'], 'context_ir':plan['config'].get('use_context_ir'),
                     'duration':out['duration'], 'sha256':out['sha256'], 'created_at':Path(out['output']).stat().st_mtime if Path(out['output']).is_file() else 0,
@@ -640,7 +641,8 @@ class VideoQueue:
                 'available':bool(row['output'] and Path(row['output']).is_file()),
                 'duration':row['duration'], 'model':row['model'], 'resolution':row['resolution'], 'ratio':row['ratio'],
                 'created_at':row['created_at'], 'submit_id':row['submit_id'], 'task_id':row['task_id'],
-                'scene_sheet_id':row.get('scene_sheet_id'), 'queue_phase':row['phase'], 'error':row.get('error') or row['task_error'], 'job_id':row['id'],
+                'scene_sheet_id':row.get('scene_sheet_id'), 'sheet_revision':row.get('sheet_revision'),
+                'queue_phase':row['phase'], 'error':row.get('error') or row['task_error'], 'job_id':row['id'],
                 'assembly_id':links.get(row['id']), 'batch_id':row['batch_id'],
                 'creation_id':row.get('creation_id'), 'busy':row['busy'],
                 **{key:row[key] for key in ('tracking','platform_complete','local_available','complete_ready','complete_id','complete_output')},

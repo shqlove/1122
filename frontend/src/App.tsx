@@ -50,6 +50,7 @@ import { PublicationDestination } from "./Publication";
 import { DouyinPublish } from "./DouyinPublish";
 import { PublishedCleanup } from "./PublishedCleanup";
 import { VideoProgress } from "./VideoProgress";
+import { SceneQcPanel } from "./SceneQcPanel";
 import { SceneStudio } from "./SceneStudio";
 
 const Context = createContext<any>(null);
@@ -596,7 +597,10 @@ function HistoryReference({ itemId, reference }: any) {
   </div>;
 }
 
+const bridgeKinds = ["assembly", "external", "repair", "upscale"];
+
 function Overview() {
+  const [qcId, setQcId] = useState("");
   const { lib, overview: view, setOverview, goSource, goPost, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
   const [batchAction,setBatchAction] = useState<string | null>(null), [batchResult,setBatchResult] = useState("");
   const [operating,setOperating] = useState(false);
@@ -605,7 +609,7 @@ function Overview() {
   const change = (values: any) => setOverview((old: any) => ({...old, ...values, limit: values.limit || 24}));
   const allGroups = lib.groups || [];
   const groups = allGroups.filter((g:any)=>view.filter==="trash" ? g.trashed : !g.trashed);
-  const videos = lib.items.filter((v: any) => ["generation", "assembly"].includes(v.kind) && ["downloaded", "completed"].includes(v.status) && (view.filter==="trash"?v.trashed:!v.trashed));
+  const videos = lib.items.filter((v: any) => ["generation", ...bridgeKinds].includes(v.kind) && ["downloaded", "completed"].includes(v.status) && (view.filter==="trash"?v.trashed:!v.trashed));
   const matches = (v: any) => (view.project === "all" || v.project_id === view.project) &&
     `${v.project_name} ${v.group_number} ${v.person_a || ""} ${v.person_b || ""} ${v.submit_id || ""}`.toLowerCase().includes(view.search.trim().toLowerCase());
   const filteredGroups = groups.filter((g: any) => matches(g) && (view.filter === "all" || view.filter === "trash" ||
@@ -691,11 +695,12 @@ function Overview() {
         </CardContent></Card>)}</div>
     </> : <>
       <div className="section-heading wrap"><h2>生成视频 <span>{filteredVideos.length} 条</span></h2><div className="row wrap">
+        <Button variant="outline" onClick={() => act(async () => { const item = await api("qc_import_external"); if (item) { setQcId(item.id); await refresh(true); } })}>导入外部原片做质检</Button>
         <Button variant="ghost" onClick={() => change({videos: []})}>清空选择</Button>
         <Button disabled={!view.videos.length || view.filter==="trash"} onClick={() => goPost(view.videos)}>选中 {view.videos.length} 条送后期</Button>
       </div></div>
       <BatchMediaActions ids={view.videos} clear={()=>change({videos:[]})} trash={view.filter==="trash"}/>
-      <MediaGrid items={filteredVideos.slice(0, view.limit)} picked={view.videos} setPicked={(videos: string[]) => change({videos})} sourceLinks onDetails={setDetail} />
+      <MediaGrid items={filteredVideos.slice(0, view.limit)} picked={view.videos} setPicked={(videos: string[]) => change({videos})} sourceLinks onDetails={setDetail} onQc={setQcId} />
     </>}
     {!list.length && view.tab === "groups" && <Empty title="没有符合条件的图片组" body="调整筛选条件，或在项目中完成视频拆解。" />}
     {list.length > view.limit && <Button className="overview-more" variant="outline" onClick={() => change({limit: view.limit + 24})}>加载更多 · 已显示 {view.limit} / {list.length}</Button>}
@@ -706,6 +711,9 @@ function Overview() {
       <Button disabled={operating} onClick={async()=>{setOperating(true);try{const result=await api('workbench_group_batch',actionGroups,batchAction);const failed=result.filter((r:any)=>!r.ok);setBatchResult(`成功 ${result.length-failed.length} 组，失败 ${failed.length} 组${failed.length?'：'+failed.map((r:any)=>`${r.project_id}/${r.group_id}：${r.message}`).join('；'):''}`);const succeeded=new Set(result.filter((r:any)=>r.ok).map((r:any)=>`${r.project_id}:${r.group_id}`));setOverview((old:any)=>({...old,picked:old.picked.filter((id:string)=>!succeeded.has(id))}));setBatchAction(null);setGroupActionTarget(null);await refresh(true);}catch(e){setBatchResult(String(e));}finally{setOperating(false);}}}>{operating?'正在处理…':'确认操作'}</Button>
     </Modal>}
     {imageDetail && <Modal title={`${imageDetail.project_name} · 第${imageDetail.group_number}组`} onClose={() => setImageDetail(null)} wide><div className="overview-pair"><GlobalShot item={imageDetail} side="a" /><GlobalShot item={imageDetail} side="b" /></div><div className="row wrap"><Button disabled={imageDetail.trashed} onClick={() => startVideo(imageDetail.project_id, [imageDetail.group_id])}>仅生成本组</Button><Button variant="outline" onClick={() => goSource(imageDetail)}>回到来源图片组</Button></div></Modal>}
+    {qcId && <Modal wide title="逐句质检 / 救片与高清" description="复核当前视频的台词、声音、口型和拼接点。" onClose={() => setQcId("")}>
+      <SceneQcPanel key={qcId} targetId={qcId} items={lib.items} refresh={refresh} openVersion={setQcId} goPost={goPost}/>
+    </Modal>}
     {detail && <Modal title={`${detail.project_name} · ${detail.label || `第${detail.group_number}组`}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
       <p>{detail.model} · {detail.duration} 秒 · {detail.resolution} · Context-IR {detail.context_ir === true ? "开启" : detail.context_ir === false ? "关闭" : "未记录"}</p>
       {(detail.parts || [detail]).map((part: any, i: number) => <div key={i} className="submission-inputs">
@@ -1764,7 +1772,7 @@ function Generate() {
   );
 }
 
-function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, sourceLinks = false }: any) {
+function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, sourceLinks = false }: any) {
   const { play, act, goSource } = useApp();
   if (!items.length)
     return (
@@ -1804,7 +1812,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, so
                   <input
                     type="checkbox"
                     disabled={
-                      v.kind === "post" ? !v.available : v.kind === "assembly" ? !v.available : !v.archive_path
+                      v.kind === "post" || bridgeKinds.includes(v.kind) ? !v.available || v.has_audio === false : !v.archive_path
                     }
                     checked={picked.includes(v.id)}
                     onChange={(e) =>
@@ -1850,7 +1858,8 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, so
               </p>
             )}
             {v.review_note && <p className="review-note">{v.review_note}</p>}
-            {sourceLinks && <div className="row wrap">
+            {onQc && v.available && !v.trashed && <Button variant="outline" size="sm" onClick={() => onQc(v.id)}>逐句质检 / 救片与高清</Button>}
+            {sourceLinks && ["generation","assembly"].includes(v.kind) && <div className="row wrap">
               <Button variant="outline" size="sm" onClick={() => goSource(v, "generate")}>来源项目</Button>
               <Button variant="outline" size="sm" onClick={() => onDetails(v)}>提示词与素材</Button>
             </div>}
@@ -1911,7 +1920,7 @@ function Post() {
   useEffect(loadSettings, []);
   const items = lib.items.filter(
     (v: any) =>
-      !v.trashed && (v.kind === "post" ? v.source_path : v.kind === "assembly" ? v.available : v.archive_path) &&
+      !v.trashed && (v.kind === "post" ? v.source_path : bridgeKinds.includes(v.kind) ? v.available && v.has_audio !== false : v.archive_path) &&
       (showParts || !v.assembly_id || postIds.includes(v.id)) &&
       (scope === "all" || v.project_id === p?.id),
   );
@@ -1993,7 +2002,7 @@ function Post() {
             </label>
             <div>
               <strong>{v.project_name}</strong>
-              <small>{v.kind === "post" ? v.profile : v.kind === "assembly" ? "FFmpeg 完整合并视频" : "原始生成视频"}</small>
+              <small>{v.kind === "post" ? v.profile : v.label || "原始生成视频"}</small>
             </div>
             <Status value={v.status} />
             <div className="row">

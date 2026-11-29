@@ -56,6 +56,8 @@ def test_range_cache_and_no_fake_timestamps(config, tmp_path, monkeypatch):
     first=asr.transcribe(config,source,tmp_path/'cache',7,14)
     second=asr.transcribe(config,source,tmp_path/'cache',7,14)
     assert first['text']=='真实转写' and not first['cached'] and second['cached']
+    shared = asr.transcribe(config, source, tmp_path/'shared', 7, 14, alternate_caches=[tmp_path/'cache'])
+    assert shared['cached'] and shared['request_id'] == 'req'
     assert len(calls)==1
     assert first['timestamp_type']=='clip_bounds_only'
     with pytest.raises(asr.ASRError,match='片段'):

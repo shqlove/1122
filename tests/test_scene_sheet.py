@@ -114,3 +114,23 @@ def test_silent_reaction_and_subminimum_h3_duration():
     part, = plan_segments(draft)
     assert part['seconds'] == 2.5 and part['duration'] == 4
     assert not any('串嘴' in w for w in part['warnings'])
+
+
+@pytest.mark.parametrize('dual,b_anchor', [(False, '非 <Audio 1> 对比声线'), (True, '<Audio 2> 声线')])
+def test_voice_rules_surround_shots_with_short_anchors(dual, b_anchor):
+    from dialogue_tool.scene_sheet import render_h3_segments
+    prompt = render_h3_segments(dict(sheet(), limit=30, a_voice_desc='沉稳偏低', b_voice_desc='清亮少年'), dual)[0]['bound_prompt']
+    assert prompt.count('沉稳偏低') == prompt.count('清亮少年') == 2
+    assert '（<Audio 1> 声线）' in prompt and f'（{b_anchor}）' in prompt
+
+
+@pytest.mark.parametrize('events,expected', [
+    ('silence_start: 0\nsilence_end: 1\nsilence_start: 3.25', (1, 1.75, 2.25)),
+    ('silence_start: 0', (5, 5, 0)), ('', (0, 0, 5))])
+def test_audio_quality_closes_open_tail(monkeypatch, events, expected):
+    from types import SimpleNamespace
+    from dialogue_tool import scene_sheet
+    monkeypatch.setattr(scene_sheet, 'probe', lambda *a: {'format': {'duration': '5'}})
+    monkeypatch.setattr(scene_sheet, 'run', lambda *a: SimpleNamespace(returncode=0, stderr=events))
+    quality = scene_sheet.audio_quality('voice.wav', {'ffmpeg': '', 'ffprobe': ''})
+    assert tuple(quality[k] for k in ('leading_silence', 'trailing_silence', 'speech_seconds')) == expected

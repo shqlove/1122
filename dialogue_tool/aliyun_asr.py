@@ -104,7 +104,7 @@ def request_transcription(config, audio):
     return {'text': text, 'request_id': data.get('id'), 'usage': data.get('usage', {})}
 
 
-def transcribe(config, source, cache_dir, start=0, end=None):
+def transcribe(config, source, cache_dir, start=0, end=None, *, alternate_caches=()):
     with _lock:
         source = Path(source).resolve(strict=True)
         if source.suffix.lower() not in ('.mp4', '.mov', '.mkv', '.webm', '.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'):
@@ -117,8 +117,6 @@ def transcribe(config, source, cache_dir, start=0, end=None):
         if not all(math.isfinite(v) for v in (duration,start,end)) or not 0 <= start < end <= duration + .01 or end-start > 180:
             raise ASRError('单次识别须为文件内的0–180秒片段；较长文件请指定起止秒数')
         key, endpoint = credentials(config)
-        if not key:
-            raise ASRError('尚未配置阿里云百炼 Key，请运行“配置阿里云语音识别.bat”')
         digest = hashlib.sha256()
         with source.open('rb') as f:
             for part in iter(lambda: f.read(1048576), b''): digest.update(part)
@@ -127,8 +125,12 @@ def transcribe(config, source, cache_dir, start=0, end=None):
         cache = Path(cache_dir)
         cache.mkdir(parents=True, exist_ok=True)
         record = cache / (hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()+'.json')
-        if record.exists():
-            return {**json.loads(record.read_text(encoding='utf-8')), 'cached': True}
+        for folder in (cache, *alternate_caches):
+            candidate = Path(folder) / record.name
+            if candidate.is_file():
+                return {**json.loads(candidate.read_text(encoding='utf-8')), 'cached': True}
+        if not key:
+            raise ASRError('尚未配置阿里云百炼 Key，请运行“配置阿里云语音识别.bat”')
         with tempfile.TemporaryDirectory(prefix='dialogue-asr-') as tmp:
             wav = Path(tmp) / 'audio.wav'
             try:

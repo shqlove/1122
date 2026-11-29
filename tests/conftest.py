@@ -44,3 +44,36 @@ def register_python_cli(monkeypatch):
     monkeypatch.setattr(providers, 'run', run)
     monkeypatch.setattr(media, 'run', run)
     return lambda path: scripts.add(Path(path).resolve())
+
+
+@pytest.fixture
+def qc_media(tmp_path):
+    """Real local A/V fixtures. Keep service state and bridge output in the test root."""
+    import subprocess
+    from pathlib import Path
+    from dialogue_tool.desktop import DesktopAPI
+    from dialogue_tool.service import Service
+    from dialogue_tool.settings import settings
+    from dialogue_tool.workbench import save_json
+
+    tools = settings()
+    if not all(tools.get(k) for k in ('ffmpeg', 'ffprobe')):
+        pytest.skip('ffmpeg/ffprobe unavailable')
+    cfg = {k: tools[k] for k in ('ffmpeg', 'ffprobe')}
+    cfg.update(data=str(tmp_path / 'data'), postprocess_root=str(tmp_path / 'post'))
+    save_json(tmp_path / 'post' / '流程配置.json', {'inputRoot': str(tmp_path / 'bridge'), 'audio': {'engine': 'local-spatial'},
+                                                  'tools': {'python': sys.executable}})
+    def make(name, size='96x64', seconds=6, audio=True):
+        dest = tmp_path / (name + '.mp4')
+        cmd = [cfg['ffmpeg'], '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', f'testsrc2=s={size}:r=10']
+        if audio:
+            cmd += ['-f', 'lavfi', '-i', 'sine=f=220:r=48000', '-c:a', 'alac']
+        subprocess.run([*cmd, '-t', str(seconds), '-c:v', 'libx264', str(dest)], check=True)
+        return dest
+
+    api = DesktopAPI(Service(cfg))
+    src = make('source')
+    try:
+        yield api, api._qc().external(src), make
+    finally:
+        api.close()
