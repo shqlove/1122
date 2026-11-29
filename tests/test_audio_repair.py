@@ -1,10 +1,11 @@
+import math
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
-from dialogue_tool import speech
+from dialogue_tool import audio_repair, speech
 from dialogue_tool.projects import file_digest
 from dialogue_tool.workbench import read_json, save_json
 
@@ -39,6 +40,90 @@ def quote_line(api, target, start=2, end=3, ref=None):
     return api.repair_audio_quote(target['id'], start, end, '快坐下', ref or {'kind':'window','ref_start':0,'ref_end':2}, '平静')
 
 
+def stream(ffmpeg, path, args):
+    return subprocess.check_output([ffmpeg, '-v', 'error', '-i', path, *args, '-'])
+
+
+def check_streams(ffmpeg, source, output, start, end):
+    vid = ['-map', '0:v', '-c:v', 'copy', '-f', 'hash']
+    pcm = ['-map', '0:a', '-c:a', 'pcm_s16le', '-f', 's16le']
+    assert stream(ffmpeg, output, vid) == stream(ffmpeg, source, vid)
+    old, new = (stream(ffmpeg, path, pcm) for path in (source, output))
+    a, b = (round(t * 48000) * 2 for t in (start, end))
+    assert len(old) == len(new) and old[:a] == new[:a] and old[b:] == new[b:]
+    assert old[a:b] != new[a:b]
+    return old[a:b], new[a:b]
+
+
+def make_tone(ffmpeg, path, seconds, filters):
+    subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', f'sine=f=770:r=48000:d={seconds}',
+                    '-af', filters, str(path)], check=True)
+
+
+def mean_db(pcm):
+    samples = memoryview(pcm).cast('h')
+    power = sum(s * s for s in samples) / len(samples) / 32768**2
+    return 10 * math.log10(power) if power else -math.inf
+
+
+@pytest.mark.parametrize(('log', 'bounds'), [
+    ('', (0, 3)),
+    ('silence_start: 0\nsilence_end: 3', (0, 3)),
+    ('silence_start: 0', (0, 3)),
+    ('silence_start: 1\nsilence_end: 2', (0, 3)),
+    ('silence_start: 0.01\nsilence_end: 0.55\nsilence_start: 1\nsilence_end: 2\nsilence_start: 2.5',
+     (.525, 2.525)),
+])
+def test_speech_bounds_only_trim_edge_silence(log, bounds):
+    assert audio_repair._speech_bounds(log, 3) == pytest.approx(bounds)
+
+
+def test_resume_padded_tts_into_short_window(tts):
+    api, target, calls, upload, _ = tts
+    ffmpeg = api._service.config['ffmpeg']
+    start, end = 2, 3.75
+    q = quote_line(api, target, start, end)
+    folder = api._repair().folder / q['quote_id'].split('-')[0]
+    record = read_json(folder / 'quote.json')
+    save_json(folder / 'quote.json', dict(record, request_id='already-paid', task_id='remote'))
+    raw = folder / 'original.wav'
+    make_tone(ffmpeg, raw, 2.1, 'adelay=550,apad=pad_dur=0.50')
+    raw_sha = file_digest(raw)
+    calls.clear()
+    item = api.repair_audio_apply(q['quote_id'], q['credits'])
+    assert not calls and file_digest(raw) == raw_sha
+    upload.assert_not_called()
+    _, voice = check_streams(ffmpeg, target['path'], item['path'], start, end)
+    # The original track's 30 ms crossfade is over. Only the TTS can be heard here.
+    bytes_per_ms = 48 * 2
+    assert mean_db(voice[40 * bytes_per_ms:80 * bytes_per_ms]) > -30
+
+
+def test_padded_tts_still_too_long(qc_media, tmp_path):
+    api, target, _ = qc_media
+    cfg = api._service.config
+    raw = tmp_path / 'padded.wav'
+    make_tone(cfg['ffmpeg'], raw, 3, 'adelay=550,apad=pad_dur=0.50')
+    with pytest.raises(ValueError, match='倍率 .* 超出'):
+        audio_repair.replace_audio(cfg, target, raw, 2, 3.75, tmp_path / 'output.mp4')
+
+
+def test_louder_tts_matches_target_window(qc_media, tmp_path):
+    api, target, _ = qc_media
+    cfg = api._service.config
+    raw, output = tmp_path / 'louder.wav', tmp_path / 'output.mp4'
+    # H3 supplies AAC and its video can outlast the audio by a fraction of a frame.
+    source = tmp_path / 'h3.mp4'
+    subprocess.run([cfg['ffmpeg'], '-v', 'error', '-i', target['path'], '-c:v', 'copy',
+                    '-af', 'atrim=end=5.82', '-c:a', 'aac', '-b:a', '192k', str(source)], check=True)
+    make_tone(cfg['ffmpeg'], raw, 1.75, 'volume=6dB')
+    audio_repair.replace_audio(cfg, dict(target, path=str(source)), raw, 2, 3.75, output)
+    old, new = check_streams(cfg['ffmpeg'], source, output, 2, 3.75)
+    before = stream(cfg['ffmpeg'], raw, ['-f', 's16le'])
+    assert mean_db(before) - mean_db(old) == pytest.approx(6, abs=.1)
+    assert mean_db(new) == pytest.approx(mean_db(old), abs=.3)
+
+
 def test_quote_requires_exact_confirmation_and_preserves_original_tracks(tts):
     api, target, calls, upload, _ = tts
     q = quote_line(api, target)
@@ -56,14 +141,7 @@ def test_quote_requires_exact_confirmation_and_preserves_original_tracks(tts):
     body, request_id = posted[0]
     assert len(posted) == 1 and request_id == item['request_id'] and body['text'] == '快坐下'
     assert body['emotion_description'] == '平静'
-    def stream(path, args):
-        return subprocess.check_output([api._service.config['ffmpeg'], '-v', 'error', '-i', path, *args, '-'])
-    vid = ['-map', '0:v', '-c:v', 'copy', '-f', 'hash']
-    pcm = ['-map', '0:a', '-c:a', 'pcm_s16le', '-f', 's16le']
-    assert stream(item['path'], vid) == stream(target['path'], vid)
-    old, new = (stream(v['path'], pcm) for v in (target, item))
-    a, b = 2 * 48000 * 2, 3 * 48000 * 2
-    assert len(old) == len(new) and old[:a] == new[:a] and old[b:] == new[b:] and old[a:b] != new[a:b]
+    check_streams(api._service.config['ffmpeg'], target['path'], item['path'], 2, 3)
     assert api.workbench_media(item['id'])['url'].startswith('http://127.0.0.1:')
 
 

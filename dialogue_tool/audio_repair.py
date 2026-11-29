@@ -14,7 +14,7 @@ from .assets import catalog
 from .media import probe
 from .project_run import workflow_lock
 from .projects import file_digest
-from .providers import run
+from .providers import ProviderError, run
 from .scene_qc import window
 from .scene_sheet import SceneSheets
 from .workbench import read_json, save_json
@@ -26,35 +26,90 @@ def ffmpeg(config, args):
         raise ValueError('本地音轨处理失败：' + result.stderr[-500:])
 
 
+def _audio_analysis(config, source, filters):
+    # Both detection filters report their measurements at info level on stderr.
+    try:
+        result = run([config['ffmpeg'], '-nostdin', '-hide_banner', '-nostats', '-v', 'info',
+                      '-i', source, '-map', '0:a:0', '-af', filters, '-f', 'null', '-'], 600)
+    except ProviderError:
+        return ''
+    return result.stderr if result.returncode == 0 else ''
+
+
+def _speech_bounds(log, duration):
+    left, right = 0., duration
+    events = re.findall(r'silence_(start|end):\s*([-+.\deE]+)', log)
+    pending = None
+    # Some FFmpeg versions leave the final interval open at EOF.
+    for event, timestamp in [*events, ('end', duration)]:
+        if event == 'start':
+            pending = float(timestamp)
+        elif pending is not None:
+            end = float(timestamp)
+            if pending <= .01:
+                left = end
+            if end >= duration - .00001:
+                right = pending
+            pending = None
+    if left >= right:
+        return 0., duration
+    return max(0., left - .025), min(duration, right + .025)
+
+
+def _mean_volume(config, source, filters):
+    log = _audio_analysis(config, source, filters + ',volumedetect')
+    match = re.search(r'mean_volume:\s*(-?\d+(?:\.\d+)?) dB', log)
+    return float(match[1]) if match else None
+
+
 def replace_audio(config, target, raw, start, end, output):
     duration = end - start
-    factor = speech.audio_duration(raw, config) / duration
-    if not .65 <= factor <= 1.55:
-        raise ValueError(f'修音倍率 {factor:.3f} 超出 0.65–1.55，请调整起止秒或语速后重新报价')
+    raw_duration = speech.audio_duration(raw, config)
     info = probe(Path(target['path']), config['ffprobe'])
     audio = next(s for s in info['streams'] if s['codec_type'] == 'audio')
     rate = int(audio['sample_rate'])
     layout = audio.get('channel_layout') or f"{audio['channels']}c"
     offset = max(0, float(audio.get('start_time', 0)) - float(info['format'].get('start_time', 0)))
+    # Pad only if the replacement needs it. The video can end later than its audio.
+    aligned = f'asetpts=PTS-STARTPTS,adelay={round(offset*rate)}S:all=1,apad=whole_dur={end}'
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        log = _audio_analysis(config, raw, 'silencedetect=noise=-35dB:d=0.05')
+        left, right = _speech_bounds(log, raw_duration)
+        voice, trimmed_duration = raw, raw_duration
+        if left > 0 or right < raw_duration:
+            voice = Path(tmp) / 'trimmed.wav'
+            ffmpeg(config, ['-i', raw, '-af', f'atrim=start={left}:end={right}', '-c:a', 'pcm_f32le', voice])
+            trimmed_duration = speech.audio_duration(voice, config)
+        factor = trimmed_duration / duration
+        if not .65 <= factor <= 1.55:
+            raise ValueError(f'修音倍率 {factor:.3f} 超出 0.65–1.55，请调整起止秒或语速后重新报价')
+
+        original_db = _mean_volume(config, target['path'], f'{aligned},atrim=start={start}:end={end}')
+        voice_db = _mean_volume(config, voice, f'aformat=channel_layouts={layout}')
+        gain = ''
+        if original_db is not None and voice_db is not None and min(original_db, voice_db) > -45:
+            gain = f'volume={max(-6., min(6., original_db - voice_db)):.2f}dB,'
         fitted = Path(tmp) / 'tempo.wav'
-        ffmpeg(config, ['-i', raw, '-af', f'atempo={factor:.12g}', '-ar', rate, '-c:a', 'pcm_s24le', fitted])
+        ffmpeg(config, ['-i', voice, '-af', f'atempo={factor:.12g}', '-ar', rate, '-c:a', 'pcm_s24le', fitted])
         # atempo is frame based. Correct its small residual over the whole line before mixing.
         adjusted_rate = round(rate * speech.audio_duration(fitted, config) / duration)
         fade = min(.03, duration / 2)
         delay = round(start * rate)
         filters = (
-            f"[0:a:0]asetpts=PTS-STARTPTS,adelay={round(offset*rate)}S:all=1,apad=whole_dur={target['duration']},asplit[head][tail];"
+            f'[0:a:0]{aligned},asplit[head][tail];'
             f'[head]afade=t=out:st={start}:d={fade}[leading];'
             f'[tail]afade=t=in:st={end-fade}:d={fade}[trailing];'
-            f'[1:a:0]asetrate={adjusted_rate},aresample={rate},aformat=channel_layouts={layout},'
+            f'[1:a:0]asetrate={adjusted_rate},aresample={rate},aformat=channel_layouts={layout},{gain}'
             f'afade=t=in:st=0:d={fade},afade=t=out:st={duration-fade}:d={fade},'
             f'adelay={delay}S:all=1[voice];'
             '[leading][trailing][voice]amix=inputs=3:normalize=0:duration=first[mix]'
         )
         mixed = Path(tmp) / 'mixed.mp4'
+        # Match direct s16 PCM decoding of floating-point sources (e.g. H3 AAC).
+        # An intermediate 24-bit ALAC conversion rounds differently outside the window.
+        sample_fmt = ['-sample_fmt', 's16p'] if audio.get('sample_fmt') in ('flt', 'fltp', 'dbl', 'dblp') else []
         ffmpeg(config, ['-i', target['path'], '-i', fitted, '-filter_complex', filters,
-                        '-map', '0:v:0', '-map', '[mix]', '-c:v', 'copy', '-c:a', 'alac',
+                        '-map', '0:v:0', '-map', '[mix]', '-c:v', 'copy', '-c:a', 'alac', *sample_fmt,
                         '-movflags', '+faststart', mixed])
         mixed.replace(output)
     return factor
