@@ -49,7 +49,7 @@ def normalize_character_groups(project, group_ids=None):
                     group[left], group[right] = group.get(right), group.get(left)
             if group.get('reference_reviews'):
                 reviews = group['reference_reviews']
-                group['reference_reviews'] = {'a': reviews.get('b', {}), 'b': reviews.get('a', {})}
+                reviews['a'], reviews['b'] = reviews.get('b', {}), reviews.get('a', {})
             group['required_character_side'] = 'a'
         group.setdefault('generation_bindings', {})['male_side'] = 'a'
         changed.append(group['id'])
@@ -179,6 +179,10 @@ class ProjectRepository:
                     clean[f'mask_{side}'] = previous.get(f'mask_{side}') if clean[f'repaired_{side}'] else None
                     if previous.get(f'frame_{side}') == clean[f'frame_{side}'] and side in previous.get('reference_reviews', {}):
                         clean.setdefault('reference_reviews', {})[side] = previous['reference_reviews'][side]
+                if previous.get('scene_assets'):
+                    clean['scene_assets'] = previous['scene_assets']
+                    if 'scene' in previous.get('reference_reviews', {}):
+                        clean.setdefault('reference_reviews', {})['scene'] = previous['reference_reviews']['scene']
                 result.append(clean)
             project['groups'] = result
             if any(g['needs_review'] != old.get(g['id'], {}).get('needs_review', False) for g in result):

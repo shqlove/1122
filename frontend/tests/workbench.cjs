@@ -925,6 +925,13 @@ const assert = require("node:assert/strict");
   // Only the active creation is included; two segments are one complete video in order.
   await page.evaluate(()=>{
     const base=window.__videoJobs.at(-1);
+    base.references = [
+      {type:'image',role:'男主',token:'<Picture 1>'},
+      {type:'image',role:'聆听者',token:'<Picture 2>'},
+      {type:'audio',role:'音色',token:'<Audio 1>'},
+      {type:'image',role:'场景',token:'<Picture 3>'},
+      {type:'audio',role:'配角音色',token:'<Audio 2>'},
+    ];
     window.__videoJobs=[
       {...base,id:'part-2',part:2,part_count:2,prompt:'台词：“第二段实际台词”',card:{id:'card-2',ceiling:155,available_credits:500,sufficient:true,provider:'compshare'}},
       {...base,id:'part-1',part:1,part_count:2,prompt:'台词：“第一段实际台词”',card:{id:'card-1',ceiling:155,available_credits:500,sufficient:true,provider:'compshare'}},
@@ -940,6 +947,10 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:/核对本批费用.*310/}).click();
   const quoteReview=page.getByRole('dialog');
   await quoteReview.getByText('第一段实际台词',{exact:true}).waitFor();
+  await quoteReview.getByText('<Picture 3> · 场景图',{exact:true}).waitFor();
+  await quoteReview.getByText('<Audio 2> · 配角音色',{exact:true}).waitFor();
+  assert.equal(await quoteReview.locator('.video-review-images img').count(),3);
+  assert.equal(await quoteReview.locator('audio').count(),2);
   const bounds=await quoteReview.boundingBox();assert.ok(bounds.y>=0 && bounds.y+bounds.height<=620);
   const footer=await quoteReview.locator('.dialog-footer').boundingBox();assert.ok(footer.y+footer.height<=620);
   await page.screenshot({path:path.join(validation,'batch-confirmation.png')});

@@ -2,6 +2,7 @@
 import copy
 import logging
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -24,6 +25,24 @@ MAX_RETRIES = 12
 
 _queues = {}
 _queues_lock = threading.RLock()
+
+
+def planned_clips(cfg, group):
+    prompt = cfg['global_prompt']
+    if group.get('scene_assets') and prompt.startswith('【H3分段'):
+        if cfg.get('provider') != 'compshare' or cfg.get('baseline_id') != 'custom':
+            raise ValueError('场景分段需要 H3 自定义配置')
+        pieces = re.split(r'(?m)^【H3分段 (\d+) · (\d+)秒】[ \t]*\r?\n', prompt)
+        if pieces[0] or len(pieces) < 7:
+            raise ValueError('每段开头须标明段号和秒数')
+        clips = []
+        for index, duration, body in zip(pieces[1::3], pieces[2::3], pieces[3::3]):
+            if int(index) != len(clips) + 1 or not 4 <= int(duration) <= 30 or not body.strip() or '【H3分段' in body:
+                raise ValueError('请检查分段顺序、分段提示词和 H3 时长')
+            clips.append((body.strip(), int(duration)))
+        return clips
+    prompts = split_prompts(prompt) if enabled(cfg) else [prompt]
+    return [(part, cfg['duration']) for part in prompts]
 
 
 def queue_for(service):
@@ -108,6 +127,16 @@ class VideoQueue:
                 raise ValueError('参考图片在复制期间变化，请重新选择')
             result['repaired_' + side] = str(target)
             result.pop('mask_' + side, None)
+        if group.get('scene_assets'):
+            result['scene_assets'] = {}
+            for key in ('scene_image', 'b_audio'):
+                original = project_asset(source, group['scene_assets'][key])
+                digest = _sha(original)
+                target = folder / (key + '-' + digest + original.suffix)
+                shutil.copy2(original, target)
+                if _sha(target) != digest:
+                    raise ValueError('场景或配角音色在复制期间变化，请重试')
+                result['scene_assets'][key] = str(target)
         bindings = result.setdefault('generation_bindings', {})
         source_voice = voice or bindings.get('voice_path')
         if source_voice:
@@ -171,8 +200,8 @@ class VideoQueue:
             self.api.execute(staging_id, 'configure_generation', config)
             p = self.service.projects.get(staging_id)
             cfg = p['generation']
-            prompts = split_prompts(cfg['global_prompt']) if enabled(cfg) else [cfg['global_prompt']]
-            for index, prompt in enumerate(prompts, 1):
+            clips = planned_clips(cfg, group)
+            for index, (prompt, duration) in enumerate(clips, 1):
                 jid = staging_id if index == 1 else uuid.uuid4().hex
                 job = copy.deepcopy(p)
                 job_folder = batch_folder / jid
@@ -182,8 +211,8 @@ class VideoQueue:
                 job.update(id=jid, directory=str(job_folder), created_at=time.time(), video_job={
                     'batch_id': batch_id, 'creation_id': creation_id, 'source_project_id': source_id, 'source_project_name': source['name'],
                     'source_group_id': gid, 'group_number': next(i for i,g in enumerate(source['groups'],1) if g['id']==gid),
-                    'part': index, 'part_count': len(prompts), 'requested_config': config, 'voice_source': voice_source})
-                job['generation'].update(global_prompt=prompt, baseline_id='custom')
+                    'part': index, 'part_count': len(clips), 'requested_config': config, 'voice_source': voice_source})
+                job['generation'].update(global_prompt=prompt, duration=duration, baseline_id='custom')
                 job['generation'].pop('dialogue_policy', None)
                 job['generation'].pop('dialogue_plans', None)
                 job['generation'].pop('baseline_voice_path', None)
@@ -438,7 +467,26 @@ class VideoQueue:
                 continue
             cfg = p['generation']
             task = next(iter(cfg.get('tasks', {}).values()), {})
-            params = task.get('request_snapshot', {}).get('parameters', cfg)
+            snapshot = task.get('request_snapshot') or {}
+            params = snapshot.get('parameters', cfg)
+            bindings = snapshot.get('role_bindings', task.get('references', []))
+            if bindings and not snapshot and cfg.get('provider') == 'compshare':
+                from .compshare import h3_reference_bindings
+                bindings = h3_reference_bindings(bindings)
+            previews = [dict(ref) for ref in bindings if ref.get('path')]
+            if not bindings and not snapshot and not task.get('submit_id'):
+                group = p['groups'][0]
+                scene = group.get('scene_assets', {})
+                voice = group.get('generation_bindings', {}).get('voice_path')
+                for side, kind, role, path in (
+                    ('a', 'image', '人物 A', group.get('repaired_a')),
+                    ('b', 'image', '人物 B', group.get('repaired_b')),
+                    ('scene', 'image', '场景', scene.get('scene_image')),
+                    ('audio', 'audio', '音色', voice),
+                    ('b_audio', 'audio', '配角音色', scene.get('b_audio')),
+                ):
+                    if path:
+                        previews.append({'side': side, 'type': kind, 'role': role, 'path': path})
             runtime_error = self.runtime_errors.get(p['id'])
             state = {'phase': 'attention', 'error': runtime_error} if runtime_error else p['queue_state']
             meta = p['video_job']
@@ -454,8 +502,8 @@ class VideoQueue:
                                      (tracking.get('connection_error') or not tracking.get('last_checked_at') or time.time() - tracking['last_checked_at'] > 90))
             rows.append({'id': p['id'], **p['video_job'], **state, 'created_at': cfg.get('submitted_at') or p['created_at'],
                 'model': params['model'], 'duration': params['duration'], 'resolution': params['resolution'], 'ratio': params['ratio'],
-                'prompt': task.get('request_snapshot', {}).get('bound_prompt') or cfg['global_prompt'],
-                'role_bindings': task.get('request_snapshot', {}).get('role_bindings', task.get('references', [])),
+                'prompt': snapshot.get('bound_prompt') or task.get('prompt') or cfg['global_prompt'],
+                'role_bindings': bindings,
                 'queued': p['id'] in self.waiting, 'context_ir': params.get('use_context_ir'), 'card': cfg.get('pending_approval'), 'submit_id': task.get('submit_id'),
                 'task_id': task.get('task_id'), 'task_status': task.get('status'),
                 'tracking': tracking, 'local_available': local,
@@ -465,8 +513,7 @@ class VideoQueue:
                 'archive_path': task.get('archive_output'),
                 'task_error': task.get('submit_error') or task.get('error') or task.get('download_error') or task.get('query_error'),
                 'busy': p['id'] in self.active,
-                'references': [{'side': side, 'path': p['groups'][0]['repaired_' + side]} for side in ('a','b')] +
-                    ([{'side':'audio','path':p['groups'][0]['generation_bindings']['voice_path']}] if p['groups'][0].get('generation_bindings',{}).get('voice_path') else [])})
+                'references': previews})
         return sorted(rows, key=lambda r:r['created_at'], reverse=True)
 
     def library_items(self):

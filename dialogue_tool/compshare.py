@@ -40,7 +40,7 @@ def channel_for(model):
 def h3_reference_bindings(references):
     """Use the same ordered references for the preview and the paid request."""
     counts = {'image': 0, 'audio': 0}
-    expected = {'男主': 'image', '聆听者': 'image', '音色': 'audio'}
+    expected = {'男主': 'image', '聆听者': 'image', '音色': 'audio', '场景': 'image', '配角音色': 'audio'}
     bindings, seen = [], set()
     for ref in references:
         role, kind = ref['role'], ref['type']
@@ -267,7 +267,7 @@ class CompShareWorkflow(CanvasWorkflow):
             payload['speech_plan'] = speech_plan(payload, project['generation'])
         for ref in payload['references']:
             if ref['type'] == 'image':
-                ref['description'] = str(group.get('person_' + ref['side']) or '').strip()
+                ref['description'] = '统一场景空镜' if ref['side'] == 'scene' else str(group.get('person_' + ref['side']) or '').strip()
                 ref['variant'] = 'repaired' if group.get('repaired_' + ref['side']) else 'original'
                 ref['clean_reviewed'] = review_valid(group, ref)
         if cfg.get('baseline_id') == BASELINE_ID:

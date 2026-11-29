@@ -38,7 +38,7 @@ function Reference({itemId,reference}:any) {
     api('workbench_history_reference',itemId,reference.sha256).then(v=>{if(live)setUrl(v.url);}).catch(e=>{if(live)setError(String(e));});
     return()=>{live=false;};
   },[itemId,reference.sha256]);
-  return <div className="task-reference"><strong>{reference.token || reference.role || reference.type}</strong>
+  return <div className="task-reference"><strong>{[reference.token, reference.role==='场景'?'场景图':reference.role].filter(Boolean).join(' · ') || reference.type}</strong>
     {url && (reference.type==='audio'?<audio controls preload="none" src={url}/>:<img src={url} alt={`${reference.role || '图片'}提交快照`}/>)}
     {error && <p className="notice">{error}</p>}
   </div>;

@@ -48,6 +48,32 @@ def prepare(api, pid):
     return api.execute(pid, 'request_submission')['pending_approval']
 
 
+def test_scene_request_keeps_three_images_and_two_distinct_voices(setup, monkeypatch):
+    api, pid, service, calls = setup
+    p = service.projects.get(pid)
+    directory = Path(p['directory'])
+    scene = directory / 'room.png'
+    Image.new('RGB', (640, 480), 'white').save(scene)
+    voices = [directory / 'main.wav', directory / 'partner.wav']
+    for voice in voices:
+        voice.write_bytes(voice.stem.encode())
+    monkeypatch.setattr(compshare, 'probe', lambda *args: {'format': {'duration': '3'}})
+    group = p['groups'][0]
+    group.update(scene_assets={'scene_image': str(scene), 'b_audio': str(voices[1])},
+                 generation_bindings={'voice_path': str(voices[0])},
+                 prompt='@男主 @聆听者 @场景 @音色 @配角音色')
+    p['generation'].update(baseline_id='custom', preserve_prompt=True)
+    service.projects.save(p)
+    card = prepare(api, pid)
+    assert not any(c[0] == 'POST' for c in calls)
+    api.approve_submission(pid, card['id'], card['ceiling'])
+    content = next(c[2]['content'] for c in calls if c[0] == 'POST')
+    assert '<Picture 1> <Picture 2> <Picture 3> <Audio 1> <Audio 2>' in content[0]['text']
+    assert sum(item['type'] == 'image_url' for item in content) == 3
+    audio = [item['audio_url']['url'] for item in content if item['type'] == 'audio_url']
+    assert len(audio) == 2 and audio[0] != audio[1]
+
+
 def test_h3_approval_and_reference_contract(setup):
     api, pid, service, calls = setup
     card = prepare(api, pid)

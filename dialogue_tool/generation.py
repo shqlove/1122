@@ -106,9 +106,10 @@ def bind_prompt(text, tokens):
             raise CanvasError(f'提示词引用 @{role} 尚未绑定素材')
         return tokens[role]
     # Check unknown @ before substituting the actual resource tokens.
-    if '@' in re.sub(r'@(男主|聆听者|音色)', '', text):
-        raise CanvasError('存在未绑定的 @，请使用男主、聆听者或音色引用按钮')
-    return re.sub(r'@(男主|聆听者|音色)', replace, text)
+    pattern = r'@(男主|聆听者|音色|场景|配角音色)'
+    if '@' in re.sub(pattern, '', text):
+        raise CanvasError('存在未绑定的 @，请使用已绑定的素材引用')
+    return re.sub(pattern, replace, text)
 
 
 def _created_node(data):
@@ -259,6 +260,18 @@ class CanvasWorkflow:
         if bindings.get('voice_path'):
             voice = project_asset(project, bindings['voice_path'])
             refs.append({'role': '音色', 'type': 'audio', 'path': str(voice), 'sha256': _sha(voice)})
+        if group.get('scene_assets'):
+            if cfg.get('provider') != 'compshare' or cfg.get('baseline_id') != 'custom':
+                raise CanvasError('双人场景素材需要 H3 自定义配置')
+            if not bindings.get('voice_path') or cfg.get('audio_first') or not cfg.get('preserve_prompt', True):
+                raise CanvasError('双人场景需要独立主角音色、保留创作提示词和双人同期对白')
+            for key, role, kind in [('scene_image', '场景', 'image'), ('b_audio', '配角音色', 'audio')]:
+                value = group['scene_assets'].get(key)
+                if not value:
+                    raise CanvasError(f'双人场景缺少{role}')
+                path = project_asset(project, value)
+                refs.append({'role': role, 'type': kind, 'path': str(path), 'sha256': _sha(path),
+                             **({'side': 'scene'} if kind == 'image' else {})})
         bind_prompt(prompt, {r['role']: r['role'] for r in refs})
         payload = dict(prompt=named_prompt(prompt), references=refs, model=cfg.get('model'),
                        duration=cfg.get('duration'), mode='m2v', ratio=cfg.get('ratio', '4:3'),

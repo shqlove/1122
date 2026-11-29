@@ -32,7 +32,7 @@ IDS = {'type': 'array', 'items': STR, 'minItems': 1, 'uniqueItems': True}
 TOOLS = [
     ('apply_h3_baseline', '应用2026-11-07首次H3任务基准到本项目：原提示词、15秒768P16:9、Context-IR开启、原8.83秒音色、shared、保留原文。逐组绑定实际A/B图片；仅替换台词正文，短台词一条、长台词自动两条15秒，下载后按组拼接。已有任务先处理原任务再new_round；不提交生成。', _schema()),
     ('record_reference_review', '看过view_group的实际图片后记录字幕/水印检查，sha256必须取自刚查看图片。clean=true表示确实无叠加字幕水印且修复自然；有残留设false并先repair_region再复看。无需询问用户。不是自动识别结果，禁止未看图直接标记通过。', _schema({
-        'group_id': STR, 'side': {'enum': ['a','b']}, 'sha256': STR,
+        'group_id': STR, 'side': {'enum': ['a','b','scene']}, 'sha256': STR,
         'clean': {'type': 'boolean'}}, ['group_id','side','sha256','clean'])),
     ('read_media_library', '读取当前项目的生成原片、后期版本、字幕状态及后期执行记录。先读真实记录，不把已导出当已验收。', _schema()),
     ('start_postproduction', '独立第二步：仅用户另行明确要求对指定视频做后期/chuli时调用；生成、下载、合并或原片检查完成都不授权此工具。第一步在合并原片回填工作台后结束，不能自动衔接后期。传入read_media_library中的确切item_ids；分段任务选assembly合并原片，勿同时选择分段原片。阿里云真实句/词时间轴→本地空间效果→统一BGM→FFmpeg字幕合成及检查导出。不调用ChatCut或剪映，不重新生成视频。recognize=true会上传所选原片音轨给阿里云识别缺失字幕，调用前告知；已有字幕复用。失败可按原item_ids继续，识别状态不确定时不自动重新计费。返回后台run_id，继续读库查询结果。', _schema({'item_ids': IDS, 'recognize': {'type':'boolean'}}, ['item_ids','recognize'])),
@@ -235,8 +235,14 @@ class WorkflowAPI:
             if p.get('generation', {}).get('tasks', {}).get(group['id']):
                 raise ValueError('已有草稿或任务，请先新建轮次再检查素材')
             side = args['side']
-            path = (project_asset(p, group['repaired_' + side]) if group.get('repaired_' + side) else
-                    original_frame(p, group['frame_' + side], self.service.config['ffmpeg'], self.service.config['ffprobe']))
+            if side == 'scene':
+                scene = group.get('scene_assets', {}).get('scene_image')
+                if not scene:
+                    raise ValueError('本组没有场景参考图')
+                path = project_asset(p, scene)
+            else:
+                path = (project_asset(p, group['repaired_' + side]) if group.get('repaired_' + side) else
+                        original_frame(p, group['frame_' + side], self.service.config['ffmpeg'], self.service.config['ffprobe']))
             if _sha(path) != args['sha256']:
                 raise ValueError('图片已变化，请重新查看实际参考图后记录检查结果')
             group.setdefault('reference_reviews', {})[side] = {'sha256': args['sha256'], 'clean': args['clean']}
