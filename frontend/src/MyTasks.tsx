@@ -28,7 +28,7 @@ function TaskThumb({item,onClick}:any) {
   },[item.id,item.available,ref?.sha256]);
   return <button ref={element} className="task-thumb" onClick={onClick} aria-label={`查看任务 ${item.submit_id || item.task_id || item.id}`}>
     {url?<img src={url} alt={item.available?'生成视频画面':'提交参考图'}/>:<Film size={28}/>}
-    <small>{item.available?'视频':'参考图'}</small>
+    <small>{item.available?'视频':item.provider==='wan' && !item.scene_sheet_id?'文生视频':'参考图'}</small>
   </button>;
 }
 
@@ -51,7 +51,7 @@ function TaskDetail({item,onClose}:any) {
     return()=>{live=false;};
   },[item.id,item.available]);
   return <Dialog open onOpenChange={v=>{if(!v)onClose();}}><DialogContent className="task-detail bounded-dialog">
-    <DialogHeader><DialogTitle>任务详情 · 第 {item.group_number || '—'} 组{item.segment?.count>1 && ` · 第 ${item.segment.index}/${item.segment.count} 段`}</DialogTitle>
+    <DialogHeader><DialogTitle>任务详情 · {item.provider==='wan'?(item.scene_sheet_id?item.project_name:'万相文生视频'):`第 ${item.group_number || '—'} 组`}{item.segment?.count>1 && ` · 第 ${item.segment.index}/${item.segment.count} 段`}</DialogTitle>
       <DialogDescription>{item.project_name} · {item.status_label}</DialogDescription></DialogHeader>
     <div className="dialog-scroll">
     {url && <video key={item.id} controls preload="metadata" src={url} className="task-video"/>}
@@ -71,7 +71,7 @@ function TaskDetail({item,onClose}:any) {
     <pre className="task-prompt-full">{item.prompt || '这条历史记录未保存提示词。'}</pre>
     <h3>当次参考素材</h3>
     <div className="task-reference-grid">{(item.references || []).filter((r:any)=>r.sha256).map((r:any,i:number)=><Reference key={`${r.sha256}:${i}`} itemId={item.id} reference={r}/>)}</div>
-    {!item.references?.length && <p className="muted">这条记录暂未保存参考素材快照。</p>}
+    {!item.references?.length && <p className="muted">{item.provider==='wan' && !item.scene_sheet_id?'本条由文字提示词生成。':'这条记录暂未保存参考素材快照。'}</p>}
     </div><div className="dialog-footer"><Button variant="outline" onClick={onClose}>关闭详情</Button></div>
   </DialogContent></Dialog>;
 }
@@ -99,7 +99,7 @@ export function MyTasks({onGenerate,onResume,onEdit}:any) {
   const filtered=matching.filter(i=>filters.status==='all'||i.category===filters.status);
   return <div className="my-tasks">
     <div className="task-toolbar"><div className="task-search"><Search size={16}/><Input aria-label="搜索任务" placeholder="搜索提示词、项目或任务 ID" value={filters.search} onChange={e=>change({search:e.target.value})}/></div>
-      <select aria-label="任务渠道" value={filters.provider} onChange={e=>change({provider:e.target.value})}><option value="all">全部渠道</option><option value="compshare">优云智算 H3</option><option value="dreamina">即梦</option></select>
+      <select aria-label="任务渠道" value={filters.provider} onChange={e=>change({provider:e.target.value})}><option value="all">全部渠道</option><option value="compshare">优云智算 H3</option><option value="dreamina">即梦</option><option value="wan">万相 3.0</option></select>
       <select aria-label="任务来源项目" value={filters.project} onChange={e=>change({project:e.target.value})}><option value="all">全部项目</option>{projects.map(([id,name])=><option key={id} value={id}>{name} · {id.slice(0,6)}</option>)}</select>
       <select aria-label="任务批次" value={filters.batch} onChange={e=>change({batch:e.target.value})}><option value="all">全部批次</option>{batches.map(id=><option key={id} value={id}>批次 {id.slice(0,8)}</option>)}</select>
       <Button variant="outline" disabled={loading} onClick={refresh}><RefreshCw size={15}/>刷新列表</Button><Button onClick={onGenerate}>新建视频</Button>
@@ -111,7 +111,7 @@ export function MyTasks({onGenerate,onResume,onEdit}:any) {
     {!filtered.length && !loading && <div className="empty"><Film size={32}/><p>{items.length?'没有符合筛选条件的任务':'还没有任务记录，提交后会在这里自动显示。'}</p></div>}
     <div className="task-list">{filtered.slice(0,limit).map(item=><article className="task-row" key={item.id}>
       <TaskThumb item={item} onClick={()=>setSelected(item)}/>
-      <div className="task-row-main"><div className="task-row-title"><strong>{item.project_name} · 第 {item.group_number || '—'} 组{item.segment?.count>1 && ` · 第 ${item.segment.index}/${item.segment.count} 段`}</strong><Badge className={`task-state ${item.category}`}>{item.status_label}</Badge></div>
+      <div className="task-row-main"><div className="task-row-title"><strong>{item.project_name}{item.provider!=='wan' && ` · 第 ${item.group_number || '—'} 组`}{item.segment?.count>1 && ` · 第 ${item.segment.index}/${item.segment.count} 段`}</strong><Badge className={`task-state ${item.category}`}>{item.status_label}</Badge></div>
         <p className="task-prompt-excerpt">{item.prompt || '未保存提示词'}</p>
         <p className="task-row-meta">{item.provider_label} · {item.duration || '—'} 秒 · {item.resolution || '—'} · {item.ratio || '—'} <span>{date(item.created_at)}</span></p>
         <p className="task-row-id">{item.submit_id || item.task_id || '尚未提交'}{item.round!=null && item.round>=0 && ' · 历史轮次'}{item.batch_id && ` · 批次 ${(item.creation_id || item.batch_id).slice(0,8)}`}</p>

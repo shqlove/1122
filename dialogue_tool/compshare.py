@@ -38,6 +38,8 @@ def h3_video_credits(resolution, duration, context_ir):
 
 
 def channel_for(model):
+    if model == 'wan3.0-video':
+        return 'wan'
     return 'compshare' if model in MODELS else 'dreamina'
 
 
@@ -748,7 +750,10 @@ class GenerationWorkflow:
         self.h3 = CompShareWorkflow(service)
 
     def models(self):
+        from . import wan_video
         result = self.h3.models()
+        result['items'].append({'model': wan_video.MODEL, 'provider': 'wan', 'mode': 't2v', 'durations': [2, 30],
+                                'ratios': list(wan_video.RATIOS), 'resolutions': list(wan_video.RATES)})
         if self.service.config.get('dreamina_canvas'):
             try:
                 result['dreamina'] = self.canvas.models()
@@ -800,5 +805,7 @@ class GenerationWorkflow:
             return getattr(self.canvas, name)
         def routed(identifier, *args, **kwargs):
             model = (args[0] if args else kwargs.get('model')) if name == 'configure' else self.service.projects.get(identifier).get('generation', {}).get('model')
+            if channel_for(model) == 'wan':
+                raise CanvasError('万相文生视频请使用独立视频任务队列')
             return getattr(self.h3 if model in MODELS else self.canvas, name)(identifier, *args, **kwargs)
         return routed

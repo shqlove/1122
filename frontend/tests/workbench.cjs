@@ -102,7 +102,7 @@ const assert = require("node:assert/strict");
                 items.push(external);
                 return external;
               }
-              if (name === "qc_state") return {target:items.find(v => v.id === args[0]), sheets:[], seams:[3],
+              if (name === "qc_state") return {target:items.find(v => v.id === args[0]), sheets:window.__sceneSheets || [], seams:[3],
                 providers:[], pending_repairs:[], record:window.__qcRecord || {target_id:args[0],status:"pending", revision:0,
                   lines:[],voice_conclusion:"pending",lines_conclusion:"pending",lips_conclusion:"pending",splice_conclusion:"pending"}};
               if (name === "qc_save") return window.__qcRecord = {...args[1], revision:args[1].revision+1};
@@ -124,10 +124,24 @@ const assert = require("node:assert/strict");
                 return {asset_id:key, kind:key.endsWith("audio")?"audio":"image", name:key};
               }
               if(name === "scene_preview") return "about:blank";
-              if(name === "scene_queue_preview") return {total_credits:70,warnings:[],segments:[{
-                duration:13,estimated_credits:70,bound_prompt:"<Picture 1> <Picture 2> <Picture 3> <Audio 1>",references:[]
-              }]};
-              if(name === "scene_enqueue") return {batch_id:"scene-test",job_ids:["job-1"]};
+              if(name === "scene_queue_preview") {
+                if(args[1].channel !== "wan") return {total_credits:70,warnings:[],segments:[{
+                  duration:13,estimated_credits:70,bound_prompt:"<Picture 1> <Picture 2> <Picture 3> <Audio 1>",references:[]
+                }]};
+                return {provider:"wan",currency:"CNY",total_fee_fen:840,warnings:[],segments:[{
+                  duration:28,estimated_fee_fen:840,bound_prompt:"图片1 图片2 图片3 音频1 音频2",references:[]
+                }]};
+              }
+              if(name === "scene_enqueue") {
+                if(args[1].channel !== "wan") return {batch_id:"scene-test",job_ids:["job-1"]};
+                const references = ["图片1","图片2","图片3","音频1","音频2"].map((token,i)=>({
+                  type:i<3?"image":"audio",role:["男主","聆听者","场景","音色","配角音色"][i],token,url:"about:blank"}));
+                window.__videoJobs.push({id:"scene-wan",batch_id:"scene-wan-batch",source_project_name:window.__sceneSheets[0].name,
+                  scene_sheet_id:args[0],model:"wan3.0-video",part:1,part_count:1,duration:28,ratio:"4:3",resolution:"480P",
+                  prompt:"图片1 图片2 图片3 音频1 音频2",references,phase:"awaiting_approval",
+                  card:{id:"scene-card",provider:"wan",currency:"CNY",ceiling:840}});
+                return {batch_id:"scene-wan-batch",job_ids:["scene-wan"]};
+              }
               if(name === "scene_save") {
                 const saved={...args[0], id:"test-scene", revision:args[0].revision+1};
                 window.__sceneSheets=[saved];
@@ -151,10 +165,17 @@ const assert = require("node:assert/strict");
               if(name==='workbench_video_check')return window.__checkResult || {ready:true,missing:[],errors:[]};
               if(name==='workbench_video_check_status')return {busy:false,phase:'检查完成'};
               if(name==='workbench_video_voice')return {url:'data:audio/mp3;base64,'};
-              if(name==='workbench_video_draft'){const jobs=window.__videoJobs.filter(j=>j.batch_id===args[0]);jobs.forEach(j=>{j.phase='canceled';j.card=null;});return {scope:[{project_id:jobs[0].source_project_id,group_id:jobs[0].source_group_id}],config:jobs[0].requested_config,voice_source:'baseline'};}
+              if(name==='workbench_video_draft'){const jobs=window.__videoJobs.filter(j=>j.batch_id===args[0]);jobs.forEach(j=>{j.phase='canceled';j.card=null;});if(jobs[0].model==='wan3.0-video')return {scope:[],config:jobs[0].requested_config,voice_source:null};return {scope:[{project_id:jobs[0].source_project_id,group_id:jobs[0].source_group_id}],config:jobs[0].requested_config,voice_source:'baseline'};}
               if (name === "workbench_video_sources") return [{id:'p1',name:'素材项目',groups:[{id:'g1',number:1,selected:true}]},{id:'other',name:'另一集',groups:[{id:'g1',number:1,selected:true}]}];
               if (name === "workbench_video_preset") return {model:'MiniMax-H3',duration:15,ratio:'16:9',resolution:'768P',prompt_mode:'shared',common_prompt:'原镜头，台词：“原台词”，原声音。',baseline_id:'h3-first-v1',auto_split_dialogue:true,use_context_ir:true,preserve_prompt:true,audio_first:false};
               if (name === "workbench_video_models") return [{model:'seedance_2.5',label:'即梦 2.5',min:4,max:30,ratios:['16:9','4:3'],resolutions:['720p','1080p','4k']}];
+              if (name === 'workbench_wan_prepare') {
+                const [config, id] = args;
+                (window.__videoJobs ||= []).push({...config, id, batch_id:id, requested_config:config, source_project_name:'万相文生视频',
+                  part:1, part_count:1, prompt:config.common_prompt, phase:'awaiting_approval',
+                  card:{id:'wan-card', provider:'wan', currency:'CNY', ceiling:150}});
+                return {batch_id:id, job_ids:[id]};
+              }
               if (name === "workbench_video_jobs") return window.__videoJobs || [];
               if (name === "workbench_video_create_batch") {
                 if(window.__holdCreation)await new Promise(resolve=>{window.__releaseCreation=resolve;});
@@ -261,7 +282,10 @@ const assert = require("node:assert/strict");
               }
               if (name === "workbench_library")
                 return {
-                  items: window.__publishedFixture ? [...items, {...items[1],id:"published-post",group_number:2,path:"published.mp4",publication}]
+                  items: window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
+                    ...items[0], id:'wan-raw-'+i, model:'wan3.0-video', project_id:id,
+                    project_name:'万相回归原片 '+i, context_ir:null, resolution:'480P', ratio:'adaptive'
+                  }))] : window.__publishedFixture ? [...items, {...items[1],id:"published-post",group_number:2,path:"published.mp4",publication}]
                     : window.__overviewFixtures ? [...items.map(v => window.__assemblyFixture && v.kind === 'generation' ? {...v, project_id:'other', assembly_id:'assembly1'} : v), {id: "assembly1", kind: "assembly", project_id: "other", project_name: "另一集", label: "完整拼接", status: "downloaded", available: true, duration: 30, context_ir: false, parts: []}] : items,
                   groups: [{id: "p1:g1", project_id: "p1", project_name: "第一集", group_id: "g1", group_number: 1, person_a: "豪哥", generated: 1}, {id: "other:g1", project_id: "other", project_name: "另一集", group_id: "g1", group_number: 1, person_a: "黑衣男子", generated: 0}].map(g=>({...g,trashed:!!window.__trashGroups?.[g.id]})),
                   projects: [
@@ -390,6 +414,27 @@ const assert = require("node:assert/strict");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "视频生成", exact: true }).click();
   await page.getByLabel('台词正文').waitFor();
+  await page.getByLabel('生成方式').selectOption('wan');
+  await page.getByLabel('万相提示词').fill('月光下的小猫');
+  await page.getByRole('button',{name:'准备并查看费用',exact:true}).click();
+  await page.getByRole('button',{name:'核对本批费用 · ¥1.50'}).click();
+  const wanConfirm = page.getByRole('button',{name:'确认生成本批，合计 ¥1.50'});
+  assert.ok(await wanConfirm.isEnabled());
+  const wanCall = await page.evaluate(()=>window.__calls.find(c=>c[0]==='workbench_wan_prepare'));
+  assert.deepEqual(wanCall[1],{model:'wan3.0-video',duration:5,resolution:'480P',ratio:'adaptive',common_prompt:'月光下的小猫'});
+  await page.getByRole('button',{name:'返回调整'}).click();
+  await page.getByRole('button',{name:'修改本组草稿'}).click();
+  assert.equal(await page.getByLabel('万相提示词').inputValue(), '月光下的小猫');
+  await page.getByLabel('生成方式').selectOption('group');
+  await page.getByLabel('选择第 1 组').check();
+  await page.getByRole('button',{name:'准备并查看费用',exact:true}).click();
+  await page.getByRole('button',{name:/核对本批费用/}).waitFor();
+  const groupAfterWan = await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_video_create_batch').at(-1));
+  assert.equal(groupAfterWan[2].model, 'MiniMax-H3');
+  assert.equal(groupAfterWan[3], 'baseline');
+  await page.getByRole('button',{name:'另建批次'}).click();
+  await page.evaluate(()=>{window.__videoJobs=[];});
+  console.log('PASS: editing a Wan text draft and switching directly to group video submits baseline voice');
   await page.getByLabel('台词正文').fill('切页后保留草稿');
   await page.getByRole('button',{name:'导入与拆解',exact:true}).click();
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
@@ -1079,6 +1124,9 @@ const assert = require("node:assert/strict");
   console.log('PASS: cross-project batch handoff, repeated group IDs, saved scope, partial failure retry, exact payment preview, reversible deletion and compact UI');
   await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
   await page.getByLabel('制作单名称').fill('场景回归');
+  await page.getByLabel('A · 主角',{exact:true}).fill('甲');
+  await page.getByLabel('B · 配角',{exact:true}).fill('乙');
+  await page.getByLabel('场景设定',{exact:true}).fill('茶室窗边');
   await page.getByLabel('台词',{exact:true}).fill('我来说，你听。');
   await page.getByLabel('画面拍谁').selectOption('B');
   await page.getByText('第 1 段 · 镜头 1 · 预计 3 秒').waitFor();
@@ -1093,6 +1141,13 @@ const assert = require("node:assert/strict");
   assert.deepEqual(errors,[]);
   console.log('PASS: scene draft keeps speaker and visible character independent after reopening');
   assert.equal(await page.getByLabel('分辨率',{exact:true}).inputValue(),'480P');
+  assert.equal(await page.getByLabel('生成通道').inputValue(),'wan');
+  assert.equal(await page.getByLabel('单段时长上限').inputValue(),'30');
+  assert.equal(await page.getByLabel('画幅',{exact:true}).inputValue(),'4:3');
+  assert.equal(await page.getByLabel('提示词智能优化（prompt_extend）').isChecked(),false);
+  assert.ok(await page.getByLabel('附带配角音色',{exact:true}).isChecked());
+  await page.getByLabel('生成通道').selectOption('compshare');
+  assert.equal(await page.getByLabel('单段时长上限').inputValue(),'15');
   assert.ok(await page.getByLabel('Context-IR',{exact:true}).isChecked());
   assert.ok(!(await page.getByLabel('附带配角音色',{exact:true}).isChecked()));
   await page.getByLabel('镜头 1 秒数').fill('12.5');
@@ -1116,7 +1171,58 @@ const assert = require("node:assert/strict");
   assert.equal(sceneCalls.find(c=>c[0]==='scene_enqueue')[2].include_b_audio,false);
   assert.ok(!sceneCalls.some(c=>c[0]==='workbench_video_approve'));
   console.log('PASS: scene asset locks, half-second shots, one-audio preview and enqueue without approval');
+  await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
+  await page.getByText('准备生图提示词与声线', {exact:true}).click();
+  const voiceHints = page.getByText(/万相 3\.0 直接提取已绑定参考音频的原声/);
+  assert.equal(await voiceHints.count(), 0);
+  await page.getByLabel('主角声线描述').fill('沉稳偏低');
+  await page.getByLabel('生成通道').selectOption('wan');
+  assert.equal(await voiceHints.count(), 1);
+  assert.equal(await page.getByLabel('主角声线描述').inputValue(), '沉稳偏低');
+  await page.getByLabel('镜头 1 秒数').fill('28');
+  await page.locator('.scene-reference').nth(4).getByRole('button',{name:'导入音频'}).click();
+  await page.locator('.scene-reference').nth(4).getByRole('button',{name:'核对通过'}).click();
+  assert.equal(await voiceHints.count(), 2);
+  await page.getByLabel('配角声线描述').fill('清亮少年');
+  await page.getByLabel('附带配角音色', {exact:true}).uncheck();
+  assert.equal(await voiceHints.count(), 1);
+  assert.equal(await page.getByLabel('配角声线描述').inputValue(), '清亮少年');
+  await page.getByLabel('附带配角音色', {exact:true}).check();
+  await page.getByRole('button',{name:'预览分段任务与绑定'}).click();
+  await page.getByText('预计共 ¥8.40（目录价估算，实际以千问账单为准）',{exact:true}).waitFor();
+  await page.getByText('图片1 图片2 图片3 音频1 音频2',{exact:true}).waitFor();
+  const startWanScene = await page.evaluate(()=>window.__calls.length);
+  await page.getByRole('button',{name:'送入生成队列（去确认费用）'}).click();
+  await page.getByRole('button',{name:'核对本批费用 · ¥8.40'}).click();
+  const sceneCard=page.getByRole('dialog');
+  await sceneCard.getByRole('heading',{name:'场景回归',exact:true}).waitFor();
+  assert.equal(await sceneCard.locator('figure img').count(),3);
+  assert.equal(await sceneCard.locator('audio').count(),2);
+  const queuedCalls=await page.evaluate(n=>window.__calls.slice(n),startWanScene);
+  const options=queuedCalls.find(c=>c[0]==='scene_enqueue')[2];
+  assert.deepEqual({...options,revision:0},{revision:0,channel:'wan',resolution:'480P',ratio:'4:3',limit:30,
+    use_context_ir:true,prompt_extend:false,include_b_audio:true});
+  assert.ok(!queuedCalls.some(c=>c[0]==='workbench_video_approve_batch'));
+  await sceneCard.getByRole('button',{name:'确认生成本批，合计 ¥8.40'}).click();
+  await sceneCard.waitFor({state:'hidden'});
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_video_approve_batch').at(-1)),
+    ['workbench_video_approve_batch',[{job_id:'scene-wan',card_id:'scene-card',ceiling:840}],'scene-wan-batch']);
+  console.log('PASS: Wan scene defaults, five reference previews, CNY estimate and exact approval');
   await page.getByRole('button', {name:'原片库', exact:true}).click();
+  await page.evaluate(()=>{window.__wanLibrary=true;});
+  await page.getByRole('button',{name:'刷新总览'}).click();
+  const wanRaw = page.locator('.media-card').filter({hasText:'万相回归原片 0'});
+  await wanRaw.waitFor();
+  assert.equal(await wanRaw.getByRole('button',{name:'来源项目'}).count(), 0);
+  assert.doesNotMatch(await wanRaw.innerText(), /Context-IR|第\s*0?1\s*组/);
+  const linkedWanRaw = page.locator('.media-card').filter({hasText:'万相回归原片 1'});
+  assert.equal(await linkedWanRaw.getByRole('button',{name:'来源项目'}).count(), 1);
+  await wanRaw.getByRole('button',{name:'提示词与素材'}).click();
+  assert.doesNotMatch(await page.getByRole('dialog').innerText(), /Context-IR|第\s*0?1\s*组/);
+  await page.keyboard.press('Escape');
+  await page.evaluate(()=>{window.__wanLibrary=false;});
+  await page.getByRole('button',{name:'刷新总览'}).click();
+  console.log('PASS: Wan raw cards link only to real projects and omit group and Context-IR labels');
   const qcStart = await page.evaluate(() => window.__calls.length);
   await page.getByRole('button', {name:'导入外部原片做质检'}).click();
   const qc = page.getByRole('dialog');
@@ -1126,6 +1232,11 @@ const assert = require("node:assert/strict");
   await qc.getByRole('button', {name:'新增一句'}).click();
   await qc.getByLabel('选定台词',{exact:true}).fill('听他说');
   await qc.getByLabel('逐句结论').selectOption('repair_audio');
+  assert.equal(await qc.getByLabel('克隆参考音').inputValue(),'window');
+  await qc.getByLabel('关联制作单').selectOption('test-scene');
+  assert.equal(await qc.getByLabel('克隆参考音').inputValue(),'a_audio');
+  assert.equal(await qc.getByLabel('修音模型').inputValue(),'indextts2');
+  assert.equal(await qc.getByLabel('原生语速').inputValue(),'1.2');
   await qc.getByLabel('整体质检').selectOption('approved');
   await qc.getByRole('button', {name:'保存质检台账'}).click();
   await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
@@ -1133,6 +1244,14 @@ const assert = require("node:assert/strict");
   const beforeApproval = await page.evaluate(n => window.__calls.slice(n).map(c => c[0]), qcStart);
   assert.equal(beforeApproval.filter(n => n === 'repair_audio_quote').length, 1);
   assert.ok(!beforeApproval.some(n => ['repair_audio_apply','qc_transcribe','workbench_start_post'].includes(n)));
+  assert.deepEqual(await page.evaluate(()=>window.__calls.find(c=>c[0]==='repair_audio_quote').slice(-4)),
+    [{kind:'sheet',slot:'a_audio'},'','indextts2',1.2]);
+  for(const change of [()=>qc.getByLabel('原生语速').fill('1.25'),()=>qc.getByLabel('修音模型').selectOption('indextts2.5')]){
+    await change();
+    assert.equal(await qc.getByRole('button',{name:'确认 0.3 积分并执行修音'}).count(),0);
+    await qc.getByRole('button',{name:'查询精确 IndexTTS 报价'}).click();
+    await qc.getByText('本句报价 0.3 积分').waitFor();
+  }
   await qc.getByLabel('情绪（选填）').fill('冷静');
   assert.equal(await qc.getByRole('button', {name:'确认 0.3 积分并执行修音'}).count(), 0);
   await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
@@ -1149,6 +1268,32 @@ const assert = require("node:assert/strict");
   assert.equal(qcCalls.filter(c => c[0] === 'workbench_start_post').length, 0);
   assert.deepEqual(errors, []);
   console.log('PASS: external QC, frame offsets, manual ASR, quote invalidation, explicit repair approval and Wink handoff');
+  // Start with the default H3 form, then resume a saved Wan batch from My Tasks.
+  await page.goto('about:blank');
+  await page.evaluate(initializeBackend);
+  await page.evaluate(()=>{
+    const job = {id:'wan-unknown', batch_id:'wan-batch', part:1, part_count:1,
+      model:'wan3.0-video', provider:'wan', group_number:1, source_project_name:'万相文生视频',
+      duration:5, resolution:'480P', ratio:'adaptive', prompt:'夜色', submit_id:'local-only',
+      task_status:'requires_manual_review', phase:'attention'};
+    window.__videoJobs=[job];
+    window.__tasksOverride=[{...job, job_id:job.id, project_id:'wan-text', project_name:'万相文生视频',
+      status:job.task_status, queue_phase:job.phase, category:'attention', status_label:'需处理',
+      provider_label:'万相 3.0', submitted:true, available:false}];
+  });
+  await page.setContent(fs.readFileSync(path.join(validation,'workbench.html'),'utf8'));
+  await page.getByRole('button',{name:'我的任务',exact:true}).click();
+  const wanTask = page.locator('.task-row').filter({hasText:'local-only'});
+  await wanTask.getByText('文生视频',{exact:true}).waitFor();
+  assert.doesNotMatch(await wanTask.innerText(), /第\s*0?1\s*组|参考图/);
+  await wanTask.getByRole('button',{name:'查看详情'}).click();
+  assert.doesNotMatch(await page.getByRole('dialog').innerText(), /第\s*0?1\s*组|Context-IR/);
+  await page.keyboard.press('Escape');
+  await wanTask.getByRole('button',{name:'继续本批'}).click();
+  await page.getByText('填写画面描述 → 核对人民币费用 → 确认生成',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'继续原任务（不重新生成）'}).count(),0);
+  assert.deepEqual(errors, []);
+  console.log('PASS: resuming an unconfirmed Wan submission shows text-video instructions without a retry button');
   await browser.close();
 })().catch(async (e) => {
   console.error(e);

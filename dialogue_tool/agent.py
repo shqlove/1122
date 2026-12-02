@@ -66,6 +66,7 @@ if (typeof raw === "string") {
 """
 INSTRUCTIONS += IMAGE_TOOL_GUIDANCE
 INSTRUCTIONS += """
+用户明确选万相3.0文生视频时，调用create_wan_text_job准备人民币费用卡，使用用户的画面提示词，无需图片组；通过read_video_jobs和refresh_video_job跟进。以下图片组流程适用于H3和即梦。
 2026-11-15生成入口更新（覆盖前文新生成使用项目批次的路径）：新生成统一调用create_video_jobs，传原图片组ID和完整config，项目只提供素材，不先改来源generation、不归档旧任务。默认config从read_project的h3_baseline复制参数（删除mode，global_prompt改common_prompt），加baseline_id=h3-first-v1、auto_split_dialogue=true；用户明确选择即梦或手动参数时传相应custom配置。后端自动逐条准备和报价，返回job_ids后用read_video_jobs查看，提示用户到“视频生成”页逐条确认费用，不再调用prepare_batch/quote_batch/request_submission处理这些新任务。图片先view_group检查；已有有效SHA检查直接复用。队列needs_review时用view_video_job查看本条实际副本，再用返回的SHA调用review_video_job，不能未看图标记通过。查询下载用refresh_video_job，分段齐全后自动合并。旧版已有任务才继续旧版查询工具，不重复创建已存在的独立job。
 """
 
@@ -299,7 +300,8 @@ class AgentManager:
             job = queue_for(self.service).service.projects.get(args['job_id'])
             if job.get('video_job', {}).get('source_project_id') != pid:
                 raise ValueError('视频任务不属于当前来源项目')
-            targets = [job['video_job']['source_group_id']]
+            if job.get('groups') or job.get('generation', {}).get('model') != 'wan3.0-video':
+                targets = [job['video_job']['source_group_id']]
         if action == 'start_postproduction':
             from .workbench import PostWorkbench
             items = {i['id']: i for i in PostWorkbench(self.service).workbench_library()['items']}

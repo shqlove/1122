@@ -43,7 +43,7 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog";
 import { api, backendReady } from "./lib/api";
-import { VideoStudio, selectVideoSource, selectVideoSources, resumeVideoBatch, editVideoDraft } from "./VideoStudio";
+import { VideoStudio, selectVideoSource, selectVideoSources, resumeVideoBatch, editVideoDraft, wanModel } from "./VideoStudio";
 import { MyTasks } from "./MyTasks";
 import { PhoneDistribution, type DistributionMedia } from "./PhoneDistribution";
 import { PublicationDestination } from "./Publication";
@@ -79,7 +79,7 @@ function Poster({ item }: any) {
   return (
     <span ref={ref} className="poster">
       {url ? (
-        <img src={url} alt={item.label || `第 ${item.group_number} 组视频画面`} />
+        <img src={url} alt={item.model===wanModel ? (item.scene_sheet_id ? item.project_name + '画面' : '万相文生视频画面') : item.label || `第 ${item.group_number} 组视频画面`} />
       ) : (
         <Film size={38} />
       )}
@@ -539,7 +539,7 @@ export default function App() {
       </div>
       {media && (
         <Modal
-          title={`第 ${media.group_number} 组 · ${media.kind === "post" ? "后期成片" : "生成视频"}`}
+          title={media.model===wanModel ? (media.scene_sheet_id ? media.project_name : "万相文生视频") : `第 ${media.group_number} 组 · ${media.kind === "post" ? "后期成片" : "生成视频"}`}
           description={media.project_name}
           wide
           onClose={() => setMedia(null)}
@@ -714,8 +714,8 @@ function Overview() {
     {qcId && <Modal wide title="逐句质检 / 救片与高清" description="复核当前视频的台词、声音、口型和拼接点。" onClose={() => setQcId("")}>
       <SceneQcPanel key={qcId} targetId={qcId} items={lib.items} refresh={refresh} openVersion={setQcId} goPost={goPost}/>
     </Modal>}
-    {detail && <Modal title={`${detail.project_name} · ${detail.label || `第${detail.group_number}组`}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
-      <p>{detail.model} · {detail.duration} 秒 · {detail.resolution} · Context-IR {detail.context_ir === true ? "开启" : detail.context_ir === false ? "关闭" : "未记录"}</p>
+    {detail && <Modal title={detail.model===wanModel ? detail.project_name : `${detail.project_name} · ${detail.label || `第${detail.group_number}组`}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
+      <p>{detail.model} · {detail.duration} 秒 · {detail.resolution}{detail.model!==wanModel && ` · Context-IR ${detail.context_ir === true ? "开启" : detail.context_ir === false ? "关闭" : "未记录"}`}</p>
       {(detail.parts || [detail]).map((part: any, i: number) => <div key={i} className="submission-inputs">
         {detail.parts && <h3>第 {part.index} 段</h3>}
         <div className="reference-grid">{(part.references || []).map((r: any) => <HistoryReference key={r.sha256 + r.role} itemId={detail.id} reference={r} />)}</div>
@@ -1773,7 +1773,7 @@ function Generate() {
 }
 
 function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, sourceLinks = false }: any) {
-  const { play, act, goSource } = useApp();
+  const { play, act, goSource, lib } = useApp();
   if (!items.length)
     return (
       <Empty
@@ -1824,7 +1824,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
                     }
                   />
                 )}
-                <strong>{v.label || `第 ${String(v.group_number).padStart(2, "0")} 组`}</strong>
+                <strong>{v.model===wanModel ? (v.scene_sheet_id ? v.project_name : "万相文生视频") : v.label || `第 ${String(v.group_number).padStart(2, "0")} 组`}</strong>
               </label>
               <Status value={["retry_wait","downloading","assembling"].includes(v.queue_phase)?v.queue_phase:v.tracking?.stale?"stale":v.status} accepted={v.accepted} />
             </div>
@@ -1836,7 +1836,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             <small>
               {v.kind === "post"
                 ? v.profile
-                : `${v.resolution || ""} · ${v.ratio || ""} · Context-IR ${v.context_ir === true ? "开" : v.context_ir === false ? "关" : "未记录"}`}
+                : [v.resolution, v.ratio, v.model!==wanModel && `Context-IR ${v.context_ir === true ? "开" : v.context_ir === false ? "关" : "未记录"}`].filter(Boolean).join(" · ")}
             </small>
             <div className="record-meta">
               {v.kind !== "post"
@@ -1860,7 +1860,8 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             {v.review_note && <p className="review-note">{v.review_note}</p>}
             {onQc && v.available && !v.trashed && <Button variant="outline" size="sm" onClick={() => onQc(v.id)}>逐句质检 / 救片与高清</Button>}
             {sourceLinks && ["generation","assembly"].includes(v.kind) && <div className="row wrap">
-              <Button variant="outline" size="sm" onClick={() => goSource(v, "generate")}>来源项目</Button>
+              {v.project_id !== "wan-text" && lib.projects.some((p: any) => p.id === v.project_id) &&
+                <Button variant="outline" size="sm" onClick={() => goSource(v, "generate")}>来源项目</Button>}
               <Button variant="outline" size="sm" onClick={() => onDetails(v)}>提示词与素材</Button>
             </div>}
             <div className="row between">

@@ -38,9 +38,11 @@ def test_save_reopen_and_stale_update(tmp_path):
         store.save(saved)
 
 
-def test_export_validates_materials_and_writes_a_portable_bundle(tmp_path):
+@pytest.mark.parametrize('channel,dual', [('compshare', False), ('wan', False), ('wan', True)])
+def test_export_validates_materials_and_writes_a_portable_bundle(tmp_path, channel, dual):
     store = SceneSheets(tmp_path)
-    draft = sheet()
+    draft = dict(sheet(), channel=channel, include_b_audio=dual,
+                 a_voice_desc='低沉沧桑的中年男声', b_voice_desc='清亮的少年声')
     target = tmp_path / '成品.zip'
     target.write_bytes(b'previous')
     with pytest.raises(ValueError, match='三视图'):
@@ -64,11 +66,30 @@ def test_export_validates_materials_and_writes_a_portable_bundle(tmp_path):
     store.export(draft, target)
     with ZipFile(target) as z:
         manifest = json.loads(z.read('制作单.json'))
+        assert manifest['a_voice_desc'] == draft['a_voice_desc']
+        assert manifest['b_voice_desc'] == draft['b_voice_desc']
         assert all(name in z.namelist() for name in manifest['files'].values())
         assert len(manifest['segments']) == 2
         prompts = z.read('分段视频提示词.txt').decode()
         assert prompts.count('你听我说。') == prompts.count('后来呢？') == 1
         assert '拍 B · 仅 A 说' in prompts
+        if channel == 'wan':
+            assert ('b_audio' in manifest['files']) == dual
+            for part in manifest['segments']:
+                bound = part['bound_prompt']
+                assert all(ref in bound for ref in ('图片1', '图片2', '图片3', '提取 音频1 中的全部音色特征', '【输出规范】'))
+                assert all(term not in bound for term in ('@', draft['a_voice_desc'], '绝对禁止复现参考录音', '文本台词优先于录音内容'))
+                assert (draft['b_voice_desc'] in bound) == (not dual)
+                assert ('音频2' in bound) == dual
+            assert '甲正脸可见，明显张嘴，严格使用 音频1 的原声说出：“你听我说。” 口型精准同步，乙全程闭唇，句末收口。' in prompts
+            if dual:
+                assert '提取 音频2 中的全部音色特征' in prompts
+                assert '乙正脸可见，明显张嘴，严格使用 音频2 的原声说出：“后来呢？” 口型精准同步，甲全程闭唇，句末收口。' in prompts
+            else:
+                assert '乙不得使用 音频1，须使用与甲明显区分的对比声线。' in prompts
+                assert '乙正脸可见，明显张嘴，使用与甲明显区分的对比声线说出：“后来呢？” 口型精准同步，甲全程闭唇，句末收口。' in prompts
+        else:
+            assert 'b_audio' in manifest['files'] and '<Picture 3>' in prompts
 
 
 @pytest.mark.parametrize('invalid', [True, float('nan'), float('inf'), -0.5, 1.25, 120.5])
@@ -118,10 +139,11 @@ def test_silent_reaction_and_subminimum_h3_duration():
 
 @pytest.mark.parametrize('dual,b_anchor', [(False, '非 <Audio 1> 对比声线'), (True, '<Audio 2> 声线')])
 def test_voice_rules_surround_shots_with_short_anchors(dual, b_anchor):
-    from dialogue_tool.scene_sheet import render_h3_segments
-    prompt = render_h3_segments(dict(sheet(), limit=30, a_voice_desc='沉稳偏低', b_voice_desc='清亮少年'), dual)[0]['bound_prompt']
+    from dialogue_tool.scene_sheet import render_scene_segments
+    prompt = render_scene_segments(dict(sheet(), channel='compshare', limit=30, a_voice_desc='沉稳偏低', b_voice_desc='清亮少年'), dual)[0]['bound_prompt']
     assert prompt.count('沉稳偏低') == prompt.count('清亮少年') == 2
     assert '（<Audio 1> 声线）' in prompt and f'（{b_anchor}）' in prompt
+    assert '绝对禁止复现参考录音' in prompt and '文本台词优先于录音内容' in prompt
 
 
 @pytest.mark.parametrize('events,expected', [
@@ -134,3 +156,13 @@ def test_audio_quality_closes_open_tail(monkeypatch, events, expected):
     monkeypatch.setattr(scene_sheet, 'run', lambda *a: SimpleNamespace(returncode=0, stderr=events))
     quality = scene_sheet.audio_quality('voice.wav', {'ffmpeg': '', 'ffprobe': ''})
     assert tuple(quality[k] for k in ('leading_silence', 'trailing_silence', 'speech_seconds')) == expected
+
+@pytest.mark.parametrize('changes', [{'resolution': '768P'}, {'channel': 'unknown'}, {'ratio': '2:1'},
+                                     {'limit': 20}, {'include_b_audio': 1}, {'prompt_extend': 'false'}])
+def test_wan_sheet_channel_validation(tmp_path, changes):
+    store = SceneSheets(tmp_path)
+    draft = dict(sheet(), channel='wan', resolution='720P', ratio='adaptive', limit=30)
+    saved = store.save(draft)
+    assert saved['prompt_extend'] is False and saved['include_b_audio'] is True
+    with pytest.raises(ValueError):
+        store.save({**saved, **changes})

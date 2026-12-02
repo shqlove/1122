@@ -196,9 +196,11 @@ class BatchWorkbenchMixin:
             for c in cards:
                 row = rows.get(c['job_id'], {})
                 card = row.get('card') or {}
-                if row.get('phase') != 'awaiting_approval' or row.get('busy') or card.get('id') != c['card_id'] or card.get('ceiling') != c['ceiling'] or card.get('sufficient') is not True:
+                if row.get('phase') != 'awaiting_approval' or row.get('busy') or card.get('id') != c['card_id'] or card.get('ceiling') != c['ceiling'] or (card.get('provider') != 'wan' and card.get('sufficient') is not True):
                     raise ValueError('费用卡或任务状态已变化，请刷新后重新核对')
                 provider = card['provider']
+                if provider == 'wan':
+                    continue  # Yuan-denominated list price, billed by Qianwen.
                 totals[provider] = totals.get(provider, 0) + card['ceiling']
                 balances[provider] = min(balances.get(provider, float('inf')), card['available_credits'])
             if any(total > balances[provider] for provider, total in totals.items()):

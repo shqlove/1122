@@ -86,6 +86,10 @@ TOOLS = [
 TOOLS.extend([
     ('create_video_jobs', '新生成统一使用独立视频任务。先看图、确认人物并记录清理检查，再传原图片组ID及完整生成配置。复制素材后每条独立准备报价，返回job_ids；在视频生成页逐条点击精确费用卡后才付费。项目旧任务和分析不阻塞本操作，不修改来源项目。不要重复创建已有job；分段和合并由后端完成。',
      _schema({'group_ids': IDS, 'voice_source': {'enum': ['baseline', 'group'], 'description': '默认baseline成功模板原音色；用户明确选图片组绑定音色才用group'}, 'config': next(spec for name, _, spec in TOOLS if name == 'configure_generation')}, ['group_ids', 'config'])),
+    ('create_wan_text_job', '用万相 3.0 按文字提示生成视频草稿，返回独立费用卡，用户在视频生成页确认人民币费用后提交。', _schema({
+        'common_prompt': {'type': 'string', 'minLength': 1, 'maxLength': 20000},
+        'duration': {'type': 'integer', 'minimum': 2, 'maximum': 30}, 'resolution': {'enum': ['480P', '720P', '1080P']},
+        'ratio': {'enum': ['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16']}}, ['common_prompt'])),
     ('read_video_jobs', '读取当前来源项目的独立视频任务、每条状态和费用卡；跨项目切换不丢失记录。仅查询，不提交。', _schema()),
     ('refresh_video_job', '继续指定独立视频条目的报价或按原submit_id查询下载；不会付费重提。', _schema({'job_id': STR}, ['job_id'])),
     ('view_video_job', '查看独立视频任务的实际图片副本及SHA，供检查水印字幕。', _schema({'job_id': STR}, ['job_id'])),
@@ -154,15 +158,19 @@ class WorkflowAPI:
             raise ValueError('不支持的工作台操作：'+action)
         validate(args, TOOL_SCHEMAS[action])
         p = self._project(identifier)
-        if action in ('create_video_jobs', 'read_video_jobs', 'refresh_video_job', 'view_video_job', 'review_video_job'):
+        if action in ('create_video_jobs', 'create_wan_text_job', 'read_video_jobs', 'refresh_video_job', 'view_video_job', 'review_video_job'):
             from .video_queue import queue_for
             queue = queue_for(self.service)
+            if action == 'create_wan_text_job':
+                return queue.create(identifier, [], {'model': 'wan3.0-video', 'duration': 5, 'resolution': '480P', 'ratio': 'adaptive', **args})
             if action == 'create_video_jobs':
                 return queue.create(identifier, args['group_ids'], args['config'], args.get('voice_source', 'baseline'))
             if action in ('refresh_video_job', 'view_video_job', 'review_video_job'):
                 job = queue.service.projects.get(args['job_id'])
                 if job.get('video_job', {}).get('source_project_id') != identifier:
                     raise ValueError('视频任务不属于当前来源项目')
+                if action in ('view_video_job', 'review_video_job') and not job['groups']:
+                    raise ValueError('这条文生视频任务没有参考图片，请使用 read_video_jobs 查看提示词和费用')
                 if action == 'view_video_job':
                     return queue.api.execute(job['id'], 'view_group', {'group_id': job['groups'][0]['id']})
                 if action == 'review_video_job':

@@ -55,6 +55,8 @@ export function SceneQcPanel({
     [frames, setFrames] = useState<any[]>([]);
   const [lineId, setLineId] = useState(""),
     [refKind, setRefKind] = useState("window");
+  const [model, setModel] = useState("indextts2"),
+    [speed, setSpeed] = useState("1.2");
   const [refStart, setRefStart] = useState("0"),
     [refEnd, setRefEnd] = useState("2"),
     [emotion, setEmotion] = useState("");
@@ -71,6 +73,8 @@ export function SceneQcPanel({
         if (live) {
           setState(data);
           setRecord(data.record);
+          setRefKind(data.record.scene_sheet_id ? "a_audio" : "window");
+          setQuote(null);
           setUrl(media.url);
         }
       })
@@ -98,6 +102,7 @@ export function SceneQcPanel({
     return <p role="status">{message || "正在读取原片与质检台账…"}</p>;
   const target = state.target;
   const update = (patch: any) => {
+    if ("scene_sheet_id" in patch) setRefKind(patch.scene_sheet_id ? "a_audio" : "window");
     setRecord({ ...record, ...patch });
     setDirty(true);
     setMessage("");
@@ -485,9 +490,18 @@ export function SceneQcPanel({
                   </label>
                 </>
               )}
+              <Choice label="修音模型" value={model}
+                values={{indextts2: "indextts2", "indextts2.5": "indextts2.5"}}
+                change={(v: string) => { setModel(v); setQuote(null); }} />
+              <label className="field">
+                原生语速
+                <Input type="number" min="0.5" max="2" step="0.05" value={speed}
+                  onChange={(e) => { setSpeed(e.target.value); setQuote(null); }} />
+              </label>
               <label className="field">
                 情绪（选填）
                 <Input
+                  aria-describedby="emotion-help"
                   value={emotion}
                   onChange={(e) => {
                     setEmotion(e.target.value);
@@ -495,10 +509,11 @@ export function SceneQcPanel({
                   }}
                 />
               </label>
+              <small id="emotion-help">留空可最大限度保留原参考音色；填写情绪描述会改变声线</small>
             </div>
             <Button
               variant="outline"
-              disabled={dirty || target.has_audio === false}
+              disabled={dirty || target.has_audio === false || !(Number(speed) >= 0.5 && Number(speed) <= 2)}
               onClick={() =>
                 run("查询报价", async () =>
                   setQuote(
@@ -516,6 +531,8 @@ export function SceneQcPanel({
                           }
                         : { kind: "sheet", slot: refKind },
                       emotion,
+                      model,
+                      Number(speed),
                     ),
                   ),
                 )

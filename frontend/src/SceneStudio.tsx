@@ -36,6 +36,7 @@ type Sheet = {
   asset_reviews?: Record<string, { sha256: string; verified: boolean }>;
   resolution: string;
   channel: string;
+  prompt_extend?: boolean;
   use_context_ir: boolean;
   include_b_audio?: boolean;
   ratio: string;
@@ -75,13 +76,21 @@ const blank = (): Sheet => ({
   a_name: "",
   b_name: "",
   ratio: "4:3",
-  limit: 15,
+  limit: 30,
   resolution: "480P",
-  channel: "compshare",
+  channel: "wan",
+  prompt_extend: false,
+  include_b_audio: true,
   use_context_ir: true,
   shots: [blankShot()],
   assets: {},
 });
+function generationOptions(sheet: Sheet) {
+  const { channel, resolution, ratio, limit, use_context_ir } = sheet;
+  return { channel, resolution, ratio, limit, use_context_ir,
+    prompt_extend: !!sheet.prompt_extend, include_b_audio: !!sheet.include_b_audio };
+}
+
 let pending: Sheet | null = null;
 let lastId = "";
 
@@ -207,12 +216,15 @@ export function SceneStudio({
     { seconds: number; shots: Shot[]; warnings?: string[] }[]
   >([]);
   const [preview, setPreview] = useState<{
+    currency?: string;
+    total_fee_fen: number;
     total_credits: number;
     warnings: string[];
     segments: {
       duration: number;
       bound_prompt: string;
       estimated_credits: number;
+      estimated_fee_fen: number;
       references: {
         role: string;
         token: string;
@@ -295,7 +307,7 @@ export function SceneStudio({
       active = false;
       clearTimeout(timer);
     };
-  }, [loaded, form.shots, form.limit]);
+  }, [loaded, form.shots, form.limit, form.channel]);
   function edit(changes: Partial<Sheet>) {
     const next = { ...form, ...changes };
     pending = next;
@@ -354,6 +366,7 @@ export function SceneStudio({
         )}
       </div>
     );
+  const wan = form.channel === "wan";
   const complete = slots.every(
     ([key]) =>
       (key === "b_audio" && !form.include_b_audio) || !!form.assets[key],
@@ -554,6 +567,11 @@ export function SceneStudio({
                     }
                   />
                 </label>
+                {wan && form.assets[`${role}_audio`] && (role === "a" || form.include_b_audio) && (
+                  <p className="muted">
+                    万相 3.0 直接提取已绑定参考音频的原声。此处声线描述仍会保存，不拼入提示词。
+                  </p>
+                )}
               </div>
             ))}
           </div>
@@ -587,8 +605,9 @@ export function SceneStudio({
           ))}
         </details>
         <p className="muted">
-          配角音色在 H3
-          主力通道默认不传，防止覆盖主角音色。仅在明确勾选双音色时附带。
+          {wan
+            ? (form.include_b_audio ? "主角和配角两份参考音色总时长须 ≤ 15 秒。" : "主角参考音色时长须 ≤ 15 秒。")
+            : "H3 默认仅附带主角音色，防止配角覆盖主角声线。"}
         </p>
         <div className="scene-refs">
           {slots.map(([key, label, kind]) => (
@@ -615,7 +634,7 @@ export function SceneStudio({
               onPick={(id) => pick(key, id)}
               onImport={() =>
                 perform(async () => {
-                  const a: Asset | null = await api("scene_choose_asset", key);
+                  const a: Asset | null = await api("scene_choose_asset", key, form.channel);
                   if (!a) return;
                   setAssets((prev) => [
                     ...prev.filter((v) => v.asset_id !== a.asset_id),
@@ -635,10 +654,11 @@ export function SceneStudio({
             <label>
               画幅{" "}
               <select
+                aria-label="画幅"
                 value={form.ratio}
                 onChange={(e) => edit({ ratio: e.target.value })}
               >
-                {["4:3", "9:16", "16:9"].map((v) => (
+                {(wan ? ["4:3", "9:16", "16:9", "1:1", "3:4", "21:9", "adaptive"] : ["4:3", "9:16", "16:9"]).map((v) => (
                   <option key={v}>{v}</option>
                 ))}
               </select>
@@ -646,6 +666,7 @@ export function SceneStudio({
             <label>
               单段时长上限{" "}
               <select
+                aria-label="单段时长上限"
                 value={form.limit}
                 onChange={(e) => edit({ limit: Number(e.target.value) })}
               >
@@ -818,8 +839,19 @@ export function SceneStudio({
         </Button>
       </section>
       <section>
-        <h2>H3 分段任务</h2>
+        <h2>视频生成任务</h2>
         <div className="row wrap">
+          <label>
+            生成通道
+            <select aria-label="生成通道" value={form.channel} onChange={(e) => {
+              const channel = e.target.value;
+              edit({channel, limit: channel === "wan" ? 30 : 15, resolution: "480P",
+                ratio: "4:3", prompt_extend: false, include_b_audio: channel === "wan", use_context_ir: true});
+            }}>
+              <option value="wan">万相 3.0 全能参考（默认，最长 30 秒直出）</option>
+              <option value="compshare">优云智算 H3（备用，15 秒分段）</option>
+            </select>
+          </label>
           <label>
             分辨率{" "}
             <select
@@ -827,19 +859,23 @@ export function SceneStudio({
               value={form.resolution}
               onChange={(e) => edit({ resolution: e.target.value })}
             >
-              {["480P", "768P", "1080P"].map((v) => (
+              {["480P", wan ? "720P" : "768P", "1080P"].map((v) => (
                 <option key={v}>{v}</option>
               ))}
             </select>
           </label>
-          <label>
+          {wan ? <label>
+            <input type="checkbox" checked={!!form.prompt_extend}
+              onChange={(e) => edit({prompt_extend: e.target.checked})} />
+            提示词智能优化（prompt_extend）
+          </label> : <label>
             <input
               type="checkbox"
               checked={form.use_context_ir}
               onChange={(e) => edit({ use_context_ir: e.target.checked })}
             />{" "}
             Context-IR
-          </label>
+          </label>}
           <label>
             <input
               type="checkbox"
@@ -856,9 +892,7 @@ export function SceneStudio({
             onClick={() =>
               perform(async () => {
                 setPreview(
-                  await api("scene_queue_preview", form, {
-                    include_b_audio: !!form.include_b_audio,
-                  }),
+                  await api("scene_queue_preview", form, generationOptions(form)),
                 );
               })
             }
@@ -872,7 +906,7 @@ export function SceneStudio({
                 const saved = dirty || !form.id ? await save() : form;
                 const result = await api("scene_enqueue", saved.id, {
                   revision: saved.revision,
-                  include_b_audio: !!saved.include_b_audio,
+                  ...generationOptions(saved),
                 });
                 onEnqueued(result.batch_id);
               })
@@ -883,7 +917,9 @@ export function SceneStudio({
         </div>
         {preview && (
           <div>
-            <strong>预计共 {preview.total_credits} 积分</strong>
+            <strong>{preview.currency === "CNY"
+              ? "预计共 ¥" + (preview.total_fee_fen / 100).toFixed(2) + "（目录价估算，实际以千问账单为准）"
+              : "预计共 " + preview.total_credits + " 积分"}</strong>
             {preview.warnings.map((w) => (
               <p key={w}>{w}</p>
             ))}
@@ -891,7 +927,7 @@ export function SceneStudio({
               <details key={i} open>
                 <summary>
                   第 {i + 1} 段 · {part.duration} 秒 · 预计{" "}
-                  {part.estimated_credits} 积分
+                  {preview.currency === "CNY" ? "¥" + (part.estimated_fee_fen / 100).toFixed(2) : part.estimated_credits + " 积分"}
                 </summary>
                 {part.references.map((r) => (
                   <p key={r.role} className="scene-file">

@@ -10,10 +10,11 @@ import time
 import uuid
 from pathlib import Path
 
+from . import wan_video
 from .service import Service
 from .workflow_api import WorkflowAPI
 from .compshare import channel_for, h3_video_credits
-from .scene_sheet import audio_quality, normalize_sheet, render_h3_segments, validate_sheet
+from .scene_sheet import WAN_BINDINGS, audio_quality, normalize_sheet, render_scene_segments, validate_sheet
 from .generation import _sha
 from .projects import original_frame, project_asset
 from .project_run import workflow_lock, AnalysisBusy
@@ -153,6 +154,13 @@ class VideoQueue:
         return result
 
     def create(self, source_id, group_ids, config, voice_source='baseline', creation_id=None):
+        if config.get('model') == wan_video.MODEL:
+            if group_ids:
+                raise ValueError('万相文生视频只接收文字，请清空图片组')
+            with self.lock:
+                source = self.source.projects.get(source_id) if source_id else None
+                jid = wan_video.prepare(self.service, config, creation_id or uuid.uuid4().hex, source)
+            return {'job_ids': [jid], 'batch_id': jid}
         if voice_source not in ('baseline', 'group'):
             raise ValueError('请选择成功模板音色或图片组音色')
         if config.get('baseline_id') == 'h3-first-v1' and voice_source != 'baseline':
@@ -230,11 +238,12 @@ class VideoQueue:
 
     def _scene_plan(self, store, sheet, options):
         options = options or {}
-        sheet = normalize_sheet({**sheet, **{k: options[k] for k in ('ratio', 'resolution', 'use_context_ir') if k in options}})
+        keys = ('channel', 'limit', 'ratio', 'resolution', 'prompt_extend', 'use_context_ir', 'include_b_audio')
+        sheet = normalize_sheet({**sheet, **{k: options[k] for k in keys if k in options}})
         validate_sheet(sheet)
         if not all(sheet.get(k, '').strip() for k in ('a_name', 'b_name', 'setting')):
             raise ValueError('请补全两个角色名和场景设定')
-        dual = options.get('include_b_audio', False)
+        dual = sheet.get('include_b_audio', False)
         if type(dual) is not bool:
             raise ValueError('附带配角音色须为布尔值')
         assets = store.references(sheet, dual)
@@ -245,7 +254,7 @@ class VideoQueue:
             side = {'a_image': 'a', 'b_image': 'b', 'scene_image': 'scene'}.get(key, key)
             if key in sheet['asset_reviews']:
                 reviews[side] = {'sha256': asset['asset_id'], 'clean': True}
-            if asset['kind'] == 'audio':
+            if asset['kind'] == 'audio' and sheet['channel'] == 'compshare':
                 quality = audio_quality(Path(asset['path']), self.service.config)
                 warnings.extend(f"{asset['name']}：{w}" for w in quality['warnings'])
         gid = sheet.get('id') or 'scene'
@@ -254,19 +263,31 @@ class VideoQueue:
                  'repaired_a': assets['a_image']['path'], 'repaired_b': assets['b_image']['path'],
                  'generation_bindings': {'male_side': 'a', 'voice_path': assets['a_audio']['path']}}
         source = {'directory': str(store.assets), 'name': sheet['name'], 'analysis_filter': {}, 'groups': [group]}
+        parts = render_scene_segments(sheet, dual)
+        warnings.extend(f"第 {i} 段：{w}" for i, part in enumerate(parts, 1) for w in part['warnings'])
+        if sheet['channel'] == 'wan':
+            config = {'model': wan_video.MODEL, 'provider': 'wan', 'include_b_audio': dual,
+                      **{k: sheet[k] for k in ('resolution', 'ratio', 'prompt_extend')}}
+            refs = [{'role': role, 'token': token, 'side': side, 'type': assets[slot]['kind'],
+                     'path': assets[slot]['path'], 'sha256': assets[slot]['asset_id']}
+                    for slot, role, side, token in WAN_BINDINGS if slot in assets]
+            wan_video.validate_references(refs, self.service.config)
+            for part in parts:
+                wan_video.payload(dict(config, common_prompt=part['bound_prompt'], duration=part['duration']))
+                part.update(references=refs, estimated_fee_fen=wan_video.RATES[config['resolution']] * part['duration'])
+            return source, config, {'segments': parts, 'warnings': warnings, 'provider': 'wan', 'currency': 'CNY',
+                                    'total_fee_fen': sum(p['estimated_fee_fen'] for p in parts)}
         config = {'provider': 'compshare', 'model': 'MiniMax-H3', 'mode': 'm2v', 'prompt_mode': 'shared',
                   'baseline_id': 'custom', 'channel_selected': True, 'preserve_prompt': True,
                   'verbatim_prompt': True, 'mute_audio': False, **{k: sheet[k] for k in ('ratio', 'resolution', 'use_context_ir')}}
-        parts = render_h3_segments(sheet, dual)
         slots = {'男主': 'a_image', '聆听者': 'b_image', '场景': 'scene_image', '音色': 'a_audio', '配角音色': 'b_audio'}
-        for index, part in enumerate(parts, 1):
+        for part in parts:
             generation = dict(config, global_prompt=part['prompt'], duration=part['duration'])
             payload, _ = self.api.flow.h3.inputs(dict(source, generation=generation), group)
             if any(r['sha256'] != assets[slots[r['role']]]['asset_id'] for r in payload['references']):
                 raise ValueError('素材在预览期间变化，请重新导入')
             part.update(bound_prompt=payload['bound_prompt'], references=payload['role_bindings'],
                         estimated_credits=h3_video_credits(config['resolution'], part['duration'], config['use_context_ir']))
-            warnings.extend(f"第 {index} 段：{w}" for w in part['warnings'])
         return source, config, {'segments': parts, 'warnings': warnings,
                                 'total_credits': sum(p['estimated_credits'] for p in parts)}
 
@@ -286,17 +307,27 @@ class VideoQueue:
                 target = folder / jid
                 target.mkdir()
                 frozen = self._copy_group(source, group, target)
-                generation = dict(config, duration=part['duration'], global_prompt=part['prompt'])
+                wan = config['provider'] == 'wan'
+                prompt = part['bound_prompt'] if wan else part['prompt']
+                generation = dict(config, duration=part['duration'], global_prompt=prompt)
                 job = {'id': jid, 'name': sheet['name'], 'directory': str(target), 'created_at': time.time(),
                        'phase': 'review', 'analysis_filter': {}, 'groups': [frozen], 'generation': generation,
                        'video_job': {'batch_id': batch_id, 'scene_sheet_id': sheet['id'], 'sheet_revision': sheet['revision'],
                                      'source_project_id': 'scene-' + sheet['id'], 'source_project_name': sheet['name'],
                                      'source_group_id': group['id'], 'group_number': 1, 'part': index,
                                      'part_count': len(preview['segments']), 'voice_source': 'group',
-                                     'requested_config': dict(config, common_prompt=part['prompt'], duration=part['duration'])},
+                                     'requested_config': dict(config, common_prompt=prompt, duration=part['duration'])},
                        'queue_state': {'phase': 'preparing', 'updated_at': time.time()}}
                 job['video_job']['reference_sha256'] = {r['role']: r['sha256'] for r in part['references']}
-                self.api.flow.h3.inputs(job, frozen)
+                if wan:
+                    paths = {'a': frozen['repaired_a'], 'b': frozen['repaired_b'],
+                             'scene': frozen['scene_assets']['scene_image'],
+                             'a_audio': frozen['generation_bindings']['voice_path'],
+                             'b_audio': frozen['scene_assets'].get('b_audio')}
+                    generation['role_bindings'] = [dict(r, path=paths[r['side']]) for r in part['references']]
+                    wan_video.validate_references(generation['role_bindings'], self.service.config)
+                else:
+                    self.api.flow.h3.inputs(job, frozen)
                 jobs.append(job)
             self.service.projects.save_many(jobs)
         except Exception:
@@ -310,6 +341,19 @@ class VideoQueue:
     def _prepare(self, jid):
         with workflow_lock(Path(self.service.projects.get(jid)['directory'])):
             p = self.service.projects.get(jid)
+            cfg = p['generation']
+            if cfg['model'] == wan_video.MODEL and p['groups']:
+                if cfg.get('tasks'):
+                    raise ValueError('已有提交记录，请查询原任务')
+                refs = wan_video.validate_references(wan_video.frozen_bindings(p), self.service.config)
+                if not all(review_valid(p['groups'][0], ref) for ref in refs):
+                    cfg.pop('pending_approval', None)
+                    p['queue_state'] = {'phase': 'needs_review', 'error': '请核对本段实际引用的图片与音色'}
+                else:
+                    cfg['pending_approval'] = wan_video.approval_card(cfg)
+                    p['queue_state'] = {'phase': 'awaiting_approval'}
+                self.service.projects.save(p)
+                return
             gid = p['groups'][0]['id']
             check = self.api.execute(jid, 'generation_preflight', {'group_ids': [gid]})
             if not check['ready']:
@@ -358,6 +402,17 @@ class VideoQueue:
         p = self.service.projects.get(jid)
         if p['queue_state']['phase'] != 'needs_review':
             raise ValueError('本条不在图片检查阶段')
+        if p['generation']['model'] == wan_video.MODEL and p['groups']:
+            with workflow_lock(Path(p['directory'])):
+                p = self.service.projects.get(jid)
+                if p['queue_state']['phase'] != 'needs_review' or p['generation'].get('tasks'):
+                    raise ValueError('本条不在素材检查阶段')
+                refs = wan_video.validate_references(wan_video.frozen_bindings(p), self.service.config)
+                reviews = p['groups'][0].setdefault('reference_reviews', {})
+                reviews.update({r['side']: {'sha256': r['sha256'], 'clean': True} for r in refs})
+                p['queue_state'] = {'phase': 'preparing'}
+                self.service.projects.save(p)
+            return self._start(jid, lambda: self._prepare(jid))
         gid = p['groups'][0]['id']
         sheet = self.api.execute(jid, 'execution_sheet', {'group_id': gid})
         for ref in sheet['references']:
@@ -382,6 +437,26 @@ class VideoQueue:
             card = p.get('generation', {}).get('pending_approval', {})
             if p.get('queue_state', {}).get('phase') != 'awaiting_approval' or card.get('id') != card_id or card.get('ceiling') != ceiling:
                 raise ValueError('本条费用卡已变化，请刷新后核对')
+            if p['generation']['model'] == wan_video.MODEL:
+                wan_video.api_key(self.service.config)
+                def submit_wan():
+                    with workflow_lock(Path(p['directory'])):
+                        try:
+                            wan_video.submit(self.service, self.service.projects.get(jid), card_id, ceiling)
+                        except Exception as exc:
+                            cfg = self.service.projects.get(jid)['generation']
+                            if cfg.get('pending_approval') and not cfg.get('tasks'):
+                                self._save_state(jid, 'awaiting_approval', str(exc))
+                                return
+                            raise
+                    self._watch(jid)
+                with workflow_lock(Path(p['directory'])):
+                    latest = self.service.projects.get(jid)
+                    if (latest['queue_state']['phase'] != 'awaiting_approval' or latest['generation'].get('tasks')
+                            or latest['generation'].get('pending_approval') != card):
+                        raise ValueError('本条费用卡已变化，请刷新后核对')
+                    self._save_state(jid, 'submitting')
+                return self._start(jid, submit_wan)
             self._save_state(jid, 'submitting')
             def submit():
                 try:
@@ -403,6 +478,13 @@ class VideoQueue:
                 self._watch(jid)
             return self._start(jid, follow)
         if jid in self.runtime_errors or p['queue_state']['phase'] in ('attention', 'awaiting_approval'):
+            if p['generation']['model'] == wan_video.MODEL:
+                if p['groups']:
+                    return self._start(jid, lambda: self._prepare(jid))
+                if not p['generation'].get('pending_approval'):
+                    return False
+                self._save_state(jid, 'awaiting_approval')
+                return True
             return self._start(jid, lambda: self._prepare(jid))
         return False
 
@@ -468,7 +550,7 @@ class VideoQueue:
                     raise ValueError('未记录原提交 ID，不能自动继续；请核对原任务')
                 states = [t.get('status') for t in tasks]
                 if any(s in ('failed', 'canceled', 'completed_no_resource', 'requires_manual_review') for s in states):
-                    self._progress(jid, 'attention', '平台任务未成功完成，请查看原任务',
+                    self._progress(jid, 'attention', tasks[0].get('error') if p['generation']['model'] == wan_video.MODEL else '平台任务未成功完成，请查看原任务',
                                    auto_follow=False, next_attempt_at=None)
                     return
                 # H3 refresh can advance old audio-first plans by submitting video. This
@@ -478,15 +560,20 @@ class VideoQueue:
                 counts = dict(p.get('tracking', {}).get('retry_counts', {}))
                 self._progress(jid, 'tracking', stage=stage, last_attempt_at=time.time(),
                                next_attempt_at=None, auto_follow=True, retry_exhausted=False)
-                if any(s not in ('completed', 'downloaded') for s in states):
-                    self.api.execute(jid, 'refresh_results')
+                wan = p['generation']['model'] == wan_video.MODEL
+                if any(s not in ('completed', 'downloaded') for s in states) or (wan and states == ['completed']):
+                    if wan:
+                        wan_video.query(self.service, self.service.projects.get(jid))
+                    else:
+                        self.api.execute(jid, 'refresh_results')
                     counts['query'] = 0
                     self._progress(jid, 'tracking', stage=stage, last_checked_at=time.time(),
                                    connection_error=False, retry_counts=counts)
                 p = self.service.projects.get(jid)
                 states = [t.get('status') for t in p['generation']['tasks'].values()]
                 if any(s in ('failed', 'canceled', 'completed_no_resource', 'requires_manual_review') for s in states):
-                    self._progress(jid, 'attention', '平台任务未成功完成，请查看原任务',
+                    reason = next(iter(p['generation']['tasks'].values())).get('error') if wan else None
+                    self._progress(jid, 'attention', reason or '平台任务未成功完成，请查看原任务',
                                    auto_follow=False, next_attempt_at=None)
                     return
                 if not all(s in ('completed', 'downloaded') for s in states):
@@ -494,12 +581,16 @@ class VideoQueue:
                     return
                 stage = 'download'
                 self._progress(jid, 'downloading', stage=stage, connection_error=False)
-                self.api.execute(jid, 'download_results')
+                if wan:
+                    wan_video.download(self.service, self.service.projects.get(jid))
+                else:
+                    self.api.execute(jid, 'download_results')
                 counts['download'] = 0
                 self._progress(jid, 'assembling', stage='assembly', retry_counts=counts,
                                downloaded_at=time.time())
             stage = 'assembly'
-            self._assemble(p['video_job']['batch_id'])
+            if p['video_job']['part_count'] > 1:
+                self._assemble(p['video_job']['batch_id'])
             counts['assembly'] = 0
             self._progress(jid, 'downloaded', stage='done', auto_follow=False,
                            next_attempt_at=None, retry_counts=counts, connection_error=False)
@@ -543,6 +634,8 @@ class VideoQueue:
             if phase in ('submitting', 'tracking', 'downloading', 'assembling'):
                 if any(t.get('submit_id') for t in p.get('generation', {}).get('tasks', {}).values()):
                     self._start(p['id'], lambda jid=p['id']: self._watch(jid))
+                elif p['generation']['model'] == wan_video.MODEL and p['generation'].get('pending_approval'):
+                    self._save_state(p['id'], 'awaiting_approval', '素材准备曾中断，请重新核对费用')
                 else:
                     self._save_state(p['id'], 'attention', '提交过程曾中断，未记录提交ID；请核对原任务，不会自动付费')
             elif phase == 'retry_wait':
@@ -550,7 +643,7 @@ class VideoQueue:
                 continue
             elif phase == 'preparing':
                 self._save_state(p['id'], 'attention', '准备过程曾中断，请检查本条后继续报价')
-            elif phase == 'downloaded':
+            elif phase == 'downloaded' and p['video_job']['part_count'] > 1:
                 self._start(p['id'], lambda p=p: self._assemble(p['video_job']['batch_id']))
 
     def rows(self):
@@ -565,11 +658,13 @@ class VideoQueue:
             snapshot = task.get('request_snapshot') or {}
             params = snapshot.get('parameters', cfg)
             bindings = snapshot.get('role_bindings', task.get('references', []))
+            if cfg['model'] == wan_video.MODEL and not snapshot and not task.get('submit_id'):
+                bindings = cfg.get('role_bindings', [])
             if bindings and not snapshot and cfg.get('provider') == 'compshare':
                 from .compshare import h3_reference_bindings
                 bindings = h3_reference_bindings(bindings)
             previews = [dict(ref) for ref in bindings if ref.get('path')]
-            if not bindings and not snapshot and not task.get('submit_id'):
+            if p['groups'] and not bindings and not snapshot and not task.get('submit_id'):
                 group = p['groups'][0]
                 scene = group.get('scene_assets', {})
                 voice = group.get('generation_bindings', {}).get('voice_path')

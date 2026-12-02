@@ -140,6 +140,10 @@ def test_quote_requires_exact_confirmation_and_preserves_original_tracks(tts):
     posted = [args for method, route, args in calls if route == 'speech/jobs']
     body, request_id = posted[0]
     assert len(posted) == 1 and request_id == item['request_id'] and body['text'] == '快坐下'
+    legacy = read_json(api._repair().folder / q['quote_id'].split('-')[0] / 'quote.json')['plan']
+    assert 'model' not in legacy and 'speed' not in legacy
+    assert q['quote_id'].endswith(audio_repair.fingerprint(legacy))
+    assert 'model' not in body and body['speed'] == 1 and body['auto_emotion'] is False
     assert body['emotion_description'] == '平静'
     check_streams(api._service.config['ffmpeg'], target['path'], item['path'], 2, 3)
     assert api.workbench_media(item['id'])['url'].startswith('http://127.0.0.1:')
@@ -210,3 +214,19 @@ def test_price_increase_and_invalid_windows_never_submit(tts):
     with pytest.raises(ValueError, match='超出报价'):
         api.repair_audio_apply(q['quote_id'], q['credits'])
     upload.assert_not_called()
+
+def test_native_speed_and_model_bound_to_quote(tts):
+    api, target, calls, _, _ = tts
+    ref = {'kind': 'window', 'ref_start': 0, 'ref_end': 2}
+    for model, speed in [('unknown', None), (None, True), (None, .49), (None, 2.01),
+                         (None, math.nan), (None, math.inf), (None, '1.2')]:
+        with pytest.raises(ValueError):
+            api.repair_audio_quote(target['id'], 2, 3, '快坐下', ref, '', model, speed)
+    assert not calls
+    q = api.repair_audio_quote(target['id'], 2, 3, '快坐下', ref, '', 'indextts2', 1.2)
+    plan = read_json(api._repair().folder / q['quote_id'].split('-')[0] / 'quote.json')['plan']
+    assert (plan['model'], plan['speed']) == ('indextts2', 1.2)
+    assert q['quote_id'].endswith(audio_repair.fingerprint(plan))
+    api.repair_audio_apply(q['quote_id'], q['credits'])
+    body, = [args[0] for _, route, args in calls if route == 'speech/jobs']
+    assert body['model'] == 'indextts2' and body['speed'] == 1.2 and body['auto_emotion'] is False

@@ -30,6 +30,8 @@ def archive_videos(project, cfg, destination, *, group_ids=None):
     # Old batches have no submission timestamp; use the earliest original file time.
     stamp = cfg.get('submitted_at') or min(Path(t['output']).stat().st_mtime for t in tasks)
     channel = '优云智算H3' if cfg.get('model') in ('MiniMax-H3', 'minimax-h3-lite') else '即梦'
+    if cfg.get('model') == 'wan3.0-video':
+        channel = '万相3.0'
     identity = '|'.join(sorted(str(t.get('submit_id') or t.get('group_id')) for t in cfg.get('tasks', {}).values()))
     batch = hashlib.sha256(identity.encode()).hexdigest()[:8]
     folder = root / (datetime.fromtimestamp(stamp).strftime('%Y-%m-%d_%H-%M-%S') + '_' + clean_name(project['name']) + '_' + channel + '_' + batch)

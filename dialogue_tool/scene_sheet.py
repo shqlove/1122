@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from zipfile import ZipFile
 
+from . import wan_video
 from .assets import AUDIO, IMAGES, catalog, import_asset
 from .media import probe
 from .providers import run
@@ -20,10 +21,21 @@ SLOTS = {
 }
 
 
+WAN_BINDINGS = (
+    ('a_image', '男主', 'a', '图片1'), ('b_image', '聆听者', 'b', '图片2'),
+    ('scene_image', '场景', 'scene', '图片3'), ('a_audio', '音色', 'a_audio', '音频1'),
+    ('b_audio', '配角音色', 'b_audio', '音频2'),
+)
+
+
 def normalize_sheet(data):
     sheet = {'ratio': '4:3', 'limit': 15, 'channel': 'compshare', 'resolution': '480P',
              'use_context_ir': True, 'source_copy': {}, 'rounds': {}, 'a_look': '', 'b_look': '',
              'a_voice_desc': '', 'b_voice_desc': '', 'asset_reviews': {}, 'assets': {}, **data}
+    if sheet['channel'] == 'wan':
+        sheet.setdefault('prompt_extend', False)
+        sheet.setdefault('include_b_audio', True)
+        sheet['limit'] = data.get('limit', 30)
     if isinstance(sheet['source_copy'], str):
         sheet['source_copy'] = {'original': sheet['source_copy']}
     sheet['shots'] = [{'camera': '', 'lighting_blocking': '', 'action': '', 'visual': '',
@@ -47,12 +59,18 @@ def validate_shot(shot):
 def validate_sheet(data):
     if not data['name'].strip():
         raise ValueError('请填写制作单名称')
-    if data['limit'] not in (15, 30) or data['ratio'] not in ('4:3', '9:16', '16:9'):
-        raise ValueError('片段上限或画幅无效')
-    if data.get('channel', 'compshare') != 'compshare' or data.get('resolution', '480P') not in ('480P', '768P', '1080P'):
-        raise ValueError('请选择 H3 通道及支持的分辨率')
-    if type(data.get('use_context_ir', True)) is not bool or type(data.get('include_b_audio', False)) is not bool:
-        raise ValueError('Context-IR 和配角音色开关须为布尔值')
+    if data.get('channel', 'compshare') == 'wan':
+        if data['limit'] not in (15, 30) or data['ratio'] not in wan_video.RATIOS or data.get('resolution', '480P') not in wan_video.RATES:
+            raise ValueError('万相片段上限、分辨率或画幅无效')
+        if type(data.get('prompt_extend', False)) is not bool or type(data.get('include_b_audio', True)) is not bool:
+            raise ValueError('提示词智能优化和配角音色须为布尔值')
+    else:
+        if data['limit'] not in (15, 30) or data['ratio'] not in ('4:3', '9:16', '16:9'):
+            raise ValueError('片段上限或画幅无效')
+        if data.get('channel', 'compshare') != 'compshare' or data.get('resolution', '480P') not in ('480P', '768P', '1080P'):
+            raise ValueError('请选择 H3 通道及支持的分辨率')
+        if type(data.get('use_context_ir', True)) is not bool or type(data.get('include_b_audio', False)) is not bool:
+            raise ValueError('Context-IR 和配角音色开关须为布尔值')
     for shot in data['shots']:
         validate_shot(shot)
     if any(k not in SLOTS or not re.fullmatch('[0-9a-f]{64}', v) for k, v in data['assets'].items()):
@@ -61,7 +79,9 @@ def validate_sheet(data):
 
 def plan_segments(sheet):
     segments = []
-    limit = sheet.get('limit', 15)
+    wan = sheet.get('channel') == 'wan'
+    limit = sheet.get('limit', 30 if wan else 15)
+    provider = '万相' if wan else 'H3'
     explicit = any(s.get('segment_break_after') for s in sheet['shots'])
     new_part = True
     for number, shot in enumerate(sheet['shots'], 1):
@@ -70,37 +90,39 @@ def plan_segments(sheet):
         if not speech and not (shot['seconds'] and (shot.get('action') or shot.get('visual'))):
             raise ValueError(f'镜头 {number} 缺少台词或定时反应动作')
         seconds = shot['seconds'] or max(1, math.ceil(len(re.findall(r'\w', speech)) / 5))
-        if seconds > (30 if explicit else limit):
+        if seconds > (30 if explicit and not wan else limit):
             raise ValueError(f'镜头 {number} 超过时长上限，请在自然停顿处拆开')
         if new_part or (not explicit and segments[-1]['seconds'] + seconds > limit):
             segments.append({'seconds': 0, 'shots': [], 'warnings': []})
         part = segments[-1]
         start = part['seconds']
         part['seconds'] += seconds
-        if part['seconds'] > 30:
-            raise ValueError(f'镜头 {number} 所在分段超过 H3 的 30 秒上限，请增加导演切点')
+        cap = limit if wan else 30
+        if part['seconds'] > cap:
+            raise ValueError(f'镜头 {number} 所在分段超过 {provider} 的 {cap} 秒上限，请增加导演切点')
         part['shots'].append({**shot, 'number': number, 'start': start, 'end': part['seconds'], 'seconds': seconds})
         new_part = shot.get('segment_break_after', False)
     if not segments:
         raise ValueError('请至少添加一镜台词')
     for i, part in enumerate(segments):
         shots, warnings = part['shots'], part['warnings']
-        part['duration'] = max(4, math.ceil(part['seconds']))
-        if part['seconds'] > 15:
-            warnings.append('单段超过 15 秒，建议 12–15 秒')
-        elif part['seconds'] < 12:
-            warnings.append('单段不足 12 秒，建议 12–15 秒')
-        if len(shots) < 3:
-            warnings.append('单段不足 3 镜，建议 3–4 镜')
-        if len(shots) > 4:
-            warnings.append('单段超过 4 镜，建议 3–4 镜')
-        if sum(len(re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', s['text'])) for s in shots) > 65:
-            warnings.append('单段台词超过 65 个汉字，建议 50–60 字')
+        part['duration'] = max(2 if wan else 4, math.ceil(part['seconds']))
+        if not wan:
+            if part['seconds'] > 15:
+                warnings.append('单段超过 15 秒，建议 12–15 秒')
+            elif part['seconds'] < 12:
+                warnings.append('单段不足 12 秒，建议 12–15 秒')
+            if len(shots) < 3:
+                warnings.append('单段不足 3 镜，建议 3–4 镜')
+            if len(shots) > 4:
+                warnings.append('单段超过 4 镜，建议 3–4 镜')
+            if sum(len(re.findall(r'[\u3400-\u4dbf\u4e00-\u9fff]', s['text'])) for s in shots) > 65:
+                warnings.append('单段台词超过 65 个汉字，建议 50–60 字')
         for s in shots:
             if s['seconds'] <= 1.5:
                 warnings.append(f"镜头 {s['number']} 为 ≤1.5 秒碎镜")
             if s['text'].strip() and s['focus'] not in (s['speaker'], 'AB'):
-                warnings.append(f"镜头 {s['number']} 说话人与正脸焦点互斥，有 H3 串嘴风险")
+                warnings.append(f"镜头 {s['number']} 说话人与正脸焦点互斥，有 {provider} 串嘴风险")
             if not s['text'].strip() and s is not shots[-1]:
                 warnings.append(f"镜头 {s['number']} 的无台词反应建议移到尾拍")
         if i and segments[i-1]['shots'][-1]['focus'] == shots[0]['focus']:
@@ -118,22 +140,49 @@ def image_prompts(sheet):
 
 
 def render_h3_segments(sheet, include_b_audio=False):
+    return render_scene_segments(dict(sheet, channel='compshare'), include_b_audio)
+
+
+def render_scene_segments(sheet, include_b_audio=None):
     from .generation import bind_prompt
-    tokens = {'男主': '<Picture 1>', '聆听者': '<Picture 2>', '场景': '<Picture 3>', '音色': '<Audio 1>'}
-    if include_b_audio:
-        tokens['配角音色'] = '<Audio 2>'
+    wan = sheet.get('channel') == 'wan'
+    if include_b_audio is None:
+        include_b_audio = sheet.get('include_b_audio', wan)
     parts = plan_segments(sheet)
     names = {'A': sheet['a_name'], 'B': sheet['b_name']}
-    voice_a = '严格绑定 @音色，保持原声的音高、语速、口音和质感。' + sheet.get('a_voice_desc', '')
-    voice_b = ('严格绑定 @配角音色。' if include_b_audio else
-               '绝对不能使用 @音色，必须使用与主角截然不同的对比声线。') + (sheet.get('b_voice_desc') or '年轻、明亮清晰，与主角区分。')
-    anchors = {'A': '（@音色 声线）', 'B': '（@配角音色 声线）' if include_b_audio else '（非 @音色 对比声线）'}
+    if wan:
+        tokens = {role: token for slot, role, _, token in WAN_BINDINGS if slot != 'b_audio' or include_b_audio}
+        extract = '提取 {ref} 中的全部音色特征、音高、语速、口音和说话质感，{name}严格使用 {ref} 的原声说话。'
+        voice_lines = ['【音色与台词】' + extract.format(ref='@音色', name=names['A'])]
+        speech = {'A': '严格使用 @音色 的原声'}
+        if include_b_audio:
+            voice_lines.append(extract.format(ref='@配角音色', name=names['B']))
+            speech['B'] = '严格使用 @配角音色 的原声'
+        else:
+            contrast = f"与{names['A']}明显区分的对比声线"
+            voice_lines.append(f"{names['B']}不得使用 @音色，须使用{contrast}。" +
+                               (sheet.get('b_voice_desc') or '年轻、明亮清晰，与主角区分。'))
+            speech['B'] = f'使用{contrast}'
+        rules = ['【输出规范】角色仅说出各镜引号内指定台词，语速自然，口型与台词精准同步，听者全程闭唇不串嘴。'
+                 '无字幕，无背景音乐，无画外音或内心独白；保持真实电影实拍光影质感，无塑料磨皮或3D动画感。']
+    else:
+        tokens = {'男主': '<Picture 1>', '聆听者': '<Picture 2>', '场景': '<Picture 3>', '音色': '<Audio 1>'}
+        if include_b_audio:
+            tokens['配角音色'] = '<Audio 2>'
+        voice_a = '严格绑定 @音色，保持原声的音高、语速、口音和质感。' + sheet.get('a_voice_desc', '')
+        voice_b = ('严格绑定 @配角音色。' if include_b_audio else
+                   '绝对不能使用 @音色，必须使用与主角截然不同的对比声线。') + (sheet.get('b_voice_desc') or '年轻、明亮清晰，与主角区分。')
+        voice_lines = [f"{names['A']} {voice_a}", f"{names['B']} {voice_b}"]
+        anchors = {'A': '（@音色 声线）', 'B': '（@配角音色 声线）' if include_b_audio else '（非 @音色 对比声线）'}
+        rules = ['【最高优先级：音频规则】', ' '.join(voice_lines),
+                 '绝对禁止复现参考录音中的具体语句、原句、语气词碎片、杂音或非台词声音。两人只说各镜指定台词，不替换、增删或改写。文本台词优先于录音内容；冲突时无条件服从文本。每秒约五字，自然停顿。',
+                 '【全局禁止项】禁止额外发言、字幕、背景音乐、画外音、内心独白及电话另一端语音。禁止因对口型扭曲姿态、说话闭嘴或听者串嘴。禁止突兀人造强光、夸张丁达尔光束、塑料磨皮或3D动画质感。']
     director = sheet.get('rounds', {}).get('director', {})
     for part in parts:
         lines = [f"{sheet.get('ratio', '4:3')} 真人电影同期对话。@男主 {names['A']}，@聆听者 {names['B']}，分别锁定各自三视图的脸、服装与发型。",
                  f"@场景 锁定无人空镜的空间、陈设与光线。{sheet['setting']}。保持左右站位与180度轴线，画面只出现这两人。",
                  ' '.join(str(director.get(k, '')) for k in ('a_character', 'b_character', 'height_difference')).strip(),
-                 f"{names['A']} {voice_a}", f"{names['B']} {voice_b}"]
+                 *voice_lines]
         for shot in part['shots']:
             who = shot['speaker']
             other = names['B' if who == 'A' else 'A']
@@ -141,22 +190,23 @@ def render_h3_segments(sheet, include_b_audio=False):
             lines.append(f"{shot['start']:g}–{shot['end']:g}秒 镜头 {shot['number']} · {focus}" +
                          (f" · 仅 {who} 说" if shot['text'].strip() else ' · 无台词反应'))
             lines.extend(shot.get(k, '') for k in ('camera', 'lighting_blocking', 'action', 'visual'))
-            if shot['text'].strip():
+            if not shot['text'].strip():
+                lines.append('两人闭唇，无对白。')
+            elif wan:
+                lines.append(f"{names[who]}正脸可见，明显张嘴，{speech[who]}说出：“{shot['text']}” "
+                             f"口型精准同步，{other}全程闭唇，句末收口。")
+            else:
                 lines.append(f"{names[who]}正脸可见，明显张嘴说话，{anchors[who]} {names[who]}：“{shot['text']}” "
                              f"口型精准同步，{other}闭唇，句末收口。")
-            else:
-                lines.append('两人闭唇，无对白。')
-        lines += ['【最高优先级：音频规则】', f"{names['A']} {voice_a} {names['B']} {voice_b}",
-                  '绝对禁止复现参考录音中的具体语句、原句、语气词碎片、杂音或非台词声音。两人只说各镜指定台词，不替换、增删或改写。文本台词优先于录音内容；冲突时无条件服从文本。每秒约五字，自然停顿。',
-                  '【全局禁止项】禁止额外发言、字幕、背景音乐、画外音、内心独白及电话另一端语音。禁止因对口型扭曲姿态、说话闭嘴或听者串嘴。禁止突兀人造强光、夸张丁达尔光束、塑料磨皮或3D动画质感。']
+        lines.extend(rules)
         part['prompt'] = '\n'.join(s for s in lines if s)
         part['bound_prompt'] = bind_prompt(part['prompt'], tokens)
     return parts
 
 
-def audio_quality(path, config):
+def audio_quality(path, config, channel="compshare"):
     duration = float(probe(path, config['ffprobe'])['format']['duration'])
-    if not 2 <= duration <= 15.08:
+    if channel == 'compshare' and not 2 <= duration <= 15.08:
         raise ValueError('H3 参考音频须为 2–15.08 秒')
     result = run([config['ffmpeg'], '-nostdin', '-hide_banner', '-i', str(path), '-map', '0:a:0',
                   '-af', 'silencedetect=noise=-40dB:d=0.12', '-f', 'null', '-'], 30)
@@ -227,13 +277,13 @@ class SceneSheets:
                 return normalize_sheet(json.loads(snapshot.read_text('utf8')))
         raise ValueError('制作单版本已变化，缺少该次历史分镜，请按原片复核')
 
-    def import_file(self, slot, file_path, config, sheet_id=None):
+    def import_file(self, slot, file_path, config, sheet_id=None, channel=None):
         label, kind = SLOTS[slot]
         if Path(file_path).suffix.lower() not in (IMAGES if kind == 'image' else AUDIO):
             raise ValueError(f'请选择{label}文件')
         with workflow_lock(self.folder):
             sheet = self.load(sheet_id) if sheet_id else None
-            quality = audio_quality(Path(file_path), config) if kind == 'audio' else {}
+            quality = audio_quality(Path(file_path), config, channel or (sheet or {}).get('channel', 'compshare')) if kind == 'audio' else {}
             asset = import_asset(file_path, self.assets, config, voice=kind == 'audio')
             if kind == 'audio':
                 asset.update(quality)
@@ -275,11 +325,11 @@ class SceneSheets:
         sheet = normalize_sheet(sheet)
         validate_sheet(sheet)
         dual = sheet.get('include_b_audio', False)
-        assets = self.references(sheet, dual or bool(sheet['assets'].get('b_audio')))
+        assets = self.references(sheet, dual or (sheet['channel'] == 'compshare' and bool(sheet['assets'].get('b_audio'))))
         records = {k: (Path(a['path']), SLOTS[k][0] + Path(a['path']).suffix) for k, a in assets.items()}
         if not all(sheet[k].strip() for k in ('a_name', 'b_name', 'setting')):
             raise ValueError('请补全两个角色名和场景设定')
-        segments = render_h3_segments(sheet, dual)
+        segments = render_scene_segments(sheet, dual)
         text = [f"第 {i} 段 · {part['duration']} 秒\n" + part['bound_prompt']
                 for i, part in enumerate(segments, 1)]
         manifest = {**sheet, 'segments': segments, 'files': {k: n for k, (_, n) in records.items()}}

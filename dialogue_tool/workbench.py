@@ -118,6 +118,12 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                            'ratios': flags['--ratio']['values'], 'resolutions': flags['--resolution']['values']})
         return result
 
+    def workbench_wan_prepare(self, config, request_id):
+        from .wan_video import MODEL
+        if config.get('model') != MODEL:
+            raise ValueError('请选择万相 3.0 文生视频模型')
+        return self._video_jobs().create(None, [], config, creation_id=request_id)
+
     def workbench_video_create(self, project_id, group_ids, config, voice_source='baseline', creation_id=None):
         return self._video_jobs().create(project_id, group_ids, config, voice_source, creation_id)
 
@@ -418,7 +424,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     label = {'needs_review': '待核对素材', 'awaiting_approval': '待确认费用'}.get(phase, label)
             else:
                 category, label = 'running', '提交中' if status == 'submitting' else '生成中'
-            items.append({**item, 'provider': provider, 'provider_label': '优云智算 H3' if provider == 'compshare' else '即梦',
+            items.append({**item, 'provider': provider, 'provider_label': {'compshare': '优云智算 H3', 'wan': '万相 3.0'}.get(provider, '即梦'),
                           'category': category, 'status_label': label,
                           'submitted': bool(item.get('submit_id') or item.get('task_id'))})
         return {'items': items}

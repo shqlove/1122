@@ -166,7 +166,11 @@ class AudioRepair:
             return wav, file_digest(wav)
         return path, sha
 
-    def quote(self, target_id, start, end, text, ref_source, emotion=''):
+    def quote(self, target_id, start, end, text, ref_source, emotion='', model=None, speed=None):
+        if model not in (None, 'indextts2', 'indextts2.5'):
+            raise ValueError('请选择有效的 IndexTTS 修音模型')
+        if speed is not None and (type(speed) not in (int, float) or not 0.5 <= speed <= 2.0):
+            raise ValueError('原生语速须为 0.5–2.0 之间的有限数值')
         target = self.resolve(target_id)
         if not target['has_audio']:
             raise ValueError('原片没有可替换的音轨')
@@ -181,6 +185,10 @@ class AudioRepair:
         plan = {'target_id': target_id, 'sha256': target['sha256'], 'start': start, 'end': end, 'text': text,
                 'billable_characters': count, 'source_path': str(path), 'source_sha256': sha,
                 'ref_source': ref_source, 'emotion_description': emotion.strip()}
+        if model is not None:
+            plan['model'] = model
+        if speed is not None:
+            plan['speed'] = float(speed)
         client = speech.SpeechClient(self.config)
         cost = speech.estimate(plan, client.request('GET', 'pricing'))
         plan['credits'] = cost
@@ -236,7 +244,9 @@ class AudioRepair:
                     raise ValueError('最新积分已超出报价，请重新报价')
                 asset = speech.upload_reference(client, plan, self.config)
                 body = {'text': plan['text'], 'voice': {'source': 'asset', 'asset_id': asset},
-                        'language': 'ZH', 'speed': 1., 'auto_emotion': False, 'save_voice': False}
+                        'language': 'ZH', 'speed': plan.get('speed', 1.), 'auto_emotion': False, 'save_voice': False}
+                if 'model' in plan:
+                    body['model'] = plan['model']
                 if plan['emotion_description']:
                     body['emotion_description'] = plan['emotion_description']
                 record.update(request_id=str(uuid.uuid4()), body=body)

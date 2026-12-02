@@ -94,6 +94,8 @@ class StudioWorkbenchMixin:
             meta = jobs[0]['video_job']
             result = {'scope': [{'project_id': meta['source_project_id'], 'group_id': meta['source_group_id']}],
                       'config': copy.deepcopy(meta['requested_config']), 'voice_source': meta['voice_source']}
+            if jobs[0]['generation'].get('model') == 'wan3.0-video':
+                result['scope'] = []
             for job in jobs:
                 job['generation'].pop('pending_approval', None)
                 job['generation'].pop('quote', None)

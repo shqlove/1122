@@ -137,8 +137,8 @@ class DesktopAPI(WorkbenchMixin):
                 self._media_server = MediaServer()
             return [{'seconds': t, 'url': self._media_server.register(p)} for t, p in frames]
 
-    def repair_audio_quote(self, target_id, start, end, text, ref_source, emotion=''):
-        return self._repair().quote(target_id, start, end, text, ref_source, emotion)
+    def repair_audio_quote(self, target_id, start, end, text, ref_source, emotion='', model=None, speed=None):
+        return self._repair().quote(target_id, start, end, text, ref_source, emotion, model, speed)
 
     def repair_audio_apply(self, quote_id, approved_ceiling):
         return self._repair().apply(quote_id, approved_ceiling)
@@ -185,11 +185,11 @@ class DesktopAPI(WorkbenchMixin):
                 raise ValueError('制作单已变化，请重新载入')
             return self._video_jobs().create_from_scene_sheet(store, sheet, options)
 
-    def scene_import_file(self, slot, file_path, sheet_id=None):
-        asset = self._scene_store().import_file(slot, file_path, self._service.config, sheet_id)
+    def scene_import_file(self, slot, file_path, sheet_id=None, channel=None):
+        asset = self._scene_store().import_file(slot, file_path, self._service.config, sheet_id, channel)
         return {k: v for k, v in asset.items() if k != 'path'}
 
-    def scene_choose_asset(self, slot):
+    def scene_choose_asset(self, slot, channel=None):
         import webview
         from .assets import IMAGES
         kind = SLOTS[slot][1]
@@ -199,7 +199,7 @@ class DesktopAPI(WorkbenchMixin):
             return None
         if kind == 'image' and Path(picked[0]).suffix.lower() not in IMAGES:
             raise ValueError('请选择人物或场景图片')
-        return self.scene_import_file(slot, picked[0])
+        return self.scene_import_file(slot, picked[0], channel=channel)
 
     def scene_preview(self, asset_id):
         from .media_server import MediaServer
