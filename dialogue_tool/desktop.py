@@ -168,6 +168,30 @@ class DesktopAPI(WorkbenchMixin):
     def scene_save(self, sheet):
         return self._scene_store().save(sheet)
 
+    def scene_import_batch_file(self):
+        import webview
+        picked = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                  file_types=('制作单 JSON (*.json)',))
+        return self.scene_import_batch(Path(picked[0]).read_text('utf-8-sig')) if picked else None
+
+    def scene_import_batch(self, payload):
+        return self._scene_store().import_batch(payload)
+
+    def scene_duplicate(self, sheet_id):
+        return self._scene_store().duplicate(sheet_id)
+
+    def scene_delete(self, sheet_id):
+        return self._scene_store().delete(sheet_id)
+
+    def scene_apply_asset_batch(self, sheet_ids, slot, asset_id):
+        return self._scene_store().apply_asset_batch(sheet_ids, slot, asset_id)
+
+    def scene_verify_asset(self, asset_id):
+        return self._scene_store().verify_asset(asset_id)
+
+    def scene_enqueue_batch(self, sheet_items, options_override=None, request_id=None):
+        return self._video_jobs().create_scene_batch(self._scene_store(), sheet_items, options_override, request_id)
+
     def scene_plan(self, sheet):
         return plan_segments(sheet)
 
@@ -186,8 +210,9 @@ class DesktopAPI(WorkbenchMixin):
             return self._video_jobs().create_from_scene_sheet(store, sheet, options)
 
     def scene_import_file(self, slot, file_path, sheet_id=None, channel=None):
-        asset = self._scene_store().import_file(slot, file_path, self._service.config, sheet_id, channel)
-        return {k: v for k, v in asset.items() if k != 'path'}
+        store = self._scene_store()
+        asset = store.import_file(slot, file_path, self._service.config, sheet_id, channel)
+        return {**{k: v for k, v in asset.items() if k != 'path'}, 'verified': asset['asset_id'] in store.verified()}
 
     def scene_choose_asset(self, slot, channel=None):
         import webview

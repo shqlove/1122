@@ -120,6 +120,13 @@ class SceneQC:
                 inherited = self.record(parent)
                 record['scene_sheet_id'] = inherited.get('scene_sheet_id') or record['scene_sheet_id']
                 record['lines'] = inherited['lines']
+                if 'duration' in target:
+                    duration = target['duration']
+                    record['lines'] = [row for row in record['lines'] if row['start'] < duration]
+                    for row in record['lines']:
+                        if row['end'] > duration:
+                            row['end'] = duration
+                            row['timecode'] = f"{row['start']:04.1f}-{duration:04.1f}"
                 if target.get('kind') == 'repair' and target.get('start') is not None and target.get('end') is not None:
                     for row in record['lines']:
                         if row['start'] < target['end'] and target['start'] < row['end']:
@@ -141,7 +148,7 @@ class SceneQC:
             lines = checked_lines(data['lines'], target['duration'])
             sheet_id = target.get('scene_sheet_id') or data.get('scene_sheet_id')
             if sheet_id:
-                SceneSheets(self.root).load(sheet_id)
+                SceneSheets(self.root).at_revision(sheet_id)
             old.update({k: data[k] for k in (*DIMENSIONS, 'status')}, lines=lines, scene_sheet_id=sheet_id,
                        revision=old['revision'] + 1)
             old.pop('diff', None)

@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/badge';
 export const wanModel = 'wan3.0-video';
 const wanDefaults = {model:wanModel, common_prompt:'', duration:5, resolution:'480P', ratio:'adaptive'};
 const fee = (provider:string, amount:number) => provider==='wan' ? `¥${(amount/100).toFixed(2)}` : `${amount} 积分`;
-const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte=>byte.toString(16).padStart(2,'0')).join('');
+export const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte=>byte.toString(16).padStart(2,'0')).join('');
 const h3 = {model:'MiniMax-H3', label:'MiniMax H3', min:4, max:30,
   ratios:['adaptive','21:9','16:9','4:3','1:1','3:4','9:16'], resolutions:['480P','768P','1080P','2K','4K']};
 const names: any = {preparing:'正在准备 / 报价',needs_review:'待核对素材',awaiting_approval:'待确认费用',
@@ -144,6 +144,8 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
   const videos=[...new Set(current.map(r=>r.batch_id || r.id))].map(id=>current.filter(r=>(r.batch_id || r.id)===id).sort((a,b)=>a.part-b.part));
   const submitted=current.filter(r=>r.submit_id || r.task_id);
   const recent=[...new Set(rows.filter(r=>r.submit_id || r.task_id).map(batchOf))].filter(Boolean).slice(0,3);
+  const draftRows=rows.filter(r=>!r.submit_id && !r.task_id && ['preparing','needs_review','awaiting_approval','attention'].includes(r.phase));
+  const drafts=[...new Set(draftRows.map(batchOf))].filter(Boolean);
   const wanBatch=current.length>0 && current.every(row=>row.model===wanModel);
   const outstanding=current.filter(r=>!r.submit_id && !r.task_id);
   const ready=outstanding.filter(r=>r.phase==='awaiting_approval' && r.card && !r.busy);
@@ -174,11 +176,21 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
     setBatchKey(result.batch_id);
     setBatchIds(result.job_ids);
   });
-  if(!form)return <div className="notice">{presetError?`生成配置加载失败：${presetError}`:'正在读取生成配置…'}{presetError && <Button onClick={loadPreset}>重试生成配置</Button>}<Button variant="outline" onClick={toggleWan}>使用万相 3.0 文生视频</Button></div>;
   return <div className="video-studio">
     <div className="section-heading wrap"><div><h2>{batchKey?'本次批次':'准备本次视频'}</h2><p className="muted">{wanScene?'核对分镜、参考图与音色 → 确认人民币费用':(batchKey ? wanBatch : isWan)?'填写画面描述 → 核对人民币费用 → 确认生成':'选图片组 → 填台词 → 看本次费用 → 确认生成'}</p></div><Button variant="outline" onClick={onOpenTasks}>查看我的任务</Button></div>
     {(error || creationState.error) && <p className="notice error" role="alert">{error || creationState.error}</p>}
     {adding && <p className="notice" role="status">{creationState.phase || '正在核对图片检查记录…'} · 可切换页面，准备会继续。</p>}
+    {!batchKey && !!drafts.length && <section className="batch-scope" aria-label="待确认费用的草稿批次">
+      <h3>待确认费用的草稿批次</h3>
+      {drafts.map(id=>{
+        const batch=rows.filter(r=>batchOf(r)===id && r.phase!=='canceled');
+        const channels=[...new Set(batch.map(r=>r.model===wanModel?'万相 3.0':r.model==='MiniMax-H3'?'优云智算 H3':'即梦'))];
+        return <div className="row between wrap" key={id}>
+          <span>{batch[0].source_project_name} · 批次 {id.slice(0,8)} · {new Set(batch.map(r=>r.batch_id)).size} 条 · {channels.join(' / ')} · 待确认 {draftRows.filter(r=>batchOf(r)===id).length} 段</span>
+          <Button size="sm" variant="outline" onClick={()=>{setBatchKey(id);setBatchIds([]);}}>去核对费用</Button>
+        </div>;
+      })}
+    </section>}
     {!batchKey && <label className="source-select">生成方式<select aria-label="生成方式" disabled={adding || pending} value={isWan?'wan':'group'} onChange={toggleWan}><option value="group">图片组参考视频 · H3 / 即梦</option><option value="wan">文生视频 · 万相 3.0</option></select></label>}
     {!batchKey && !!recent.length && <section className="batch-scope" aria-label="最近已提交批次"><h3>最近已提交批次</h3>{recent.map(id=>{const batch=rows.filter(r=>batchOf(r)===id);return <div className="row between wrap" key={id}><span>{batch[0].source_project_name} · 批次 {id.slice(0,8)} · 平台已生成 {batch.filter(platformDone).length}/{batch.length} 段 · 已下载 {batch.filter(localDone).length}/{batch.length} 段</span><Button size="sm" variant="outline" onClick={()=>{setBatchKey(id);setBatchIds([]);}}>查看本批进度</Button></div>;})}</section>}
     {batchKey ? <>
@@ -197,7 +209,8 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
       </section>
       {jobsError && <p className="notice error" role="alert">任务状态读取失败：{jobsError}。刷新成功前不可提交。</p>}
       {videos.map(parts=><VideoCard key={parts[0].batch_id || parts[0].id} parts={parts} pending={pending} onOpenRaw={onOpenRaw} onRetry={(id:string)=>run(async()=>{await api('workbench_video_refresh',id);})} onReview={(id:string)=>run(async()=>{await api('workbench_video_review',id);})} onEdit={parts[0].scene_sheet_id ? undefined : edit} onRemove={(id:string)=>run(async()=>{await api('workbench_video_draft',id,'remove');})}/>)}
-    </> : isWan ? <Card><CardContent><h3>万相 3.0 文生视频</h3>
+    </> : !form ? <div className="notice">{presetError?`生成配置加载失败：${presetError}`:'正在读取生成配置…'}{presetError && <Button onClick={loadPreset}>重试生成配置</Button>}<Button variant="outline" onClick={toggleWan}>使用万相 3.0 文生视频</Button></div>
+    : isWan ? <Card><CardContent><h3>万相 3.0 文生视频</h3>
       <label>画面描述<Textarea aria-label="万相提示词" rows={6} maxLength={20000} disabled={pending} value={form.common_prompt} onChange={e=>update({common_prompt:e.target.value})} placeholder="描述主体、动作、场景和镜头"/></label>
       <div className="video-parameters">
         <label>时长（秒）<Input type="number" min={2} max={30} disabled={pending} value={form.duration} onChange={e=>update({duration:Number(e.target.value)})}/></label>

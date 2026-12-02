@@ -159,6 +159,19 @@ def test_derived_ledgers_inherit_review_windows_independently(qc_media):
     assert api.qc_state(upscale['id'])['record']['lines'] == inherited['lines']
 
 
+def test_shorter_wink_ledger_clamps_and_discards_tail_before_save(qc_media):
+    api, parent, make = qc_media
+    record = api.qc_state(parent['id'])['record']
+    lines = [line_row(4, 5.8), line_row(5.8, 6)]
+    api.qc_save(parent['id'], dict(record, lines=lines))
+    version = api.register_upscaled_video(parent['id'], str(make('shorter', size='192x128', seconds=5.6)))
+    state = api.qc_state(version['id'])
+    saved = api.qc_save(version['id'], state['record'])
+    row, = saved['lines']
+    assert row['id'] == lines[0]['id'] and row['end'] == state['target']['duration']
+    assert api.qc_state(parent['id'])['record']['lines'] == lines
+
+
 def test_wink_reveal_generates_and_reuses_aac(qc_media, monkeypatch):
     import subprocess
     from dialogue_tool import audio_repair

@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "./lib/api";
+import { requestId } from "./VideoStudio";
 
 type Shot = {
   speaker: string;
@@ -23,6 +24,7 @@ type Shot = {
 type Sheet = {
   id: string;
   revision: number;
+  batch_name?: string;
   name: string;
   setting: string;
   a_name: string;
@@ -48,6 +50,7 @@ type Asset = {
   asset_id: string;
   name: string;
   kind: string;
+  verified?: boolean;
   duration: number | null;
   speech_seconds?: number;
   leading_silence?: number;
@@ -93,6 +96,7 @@ function generationOptions(sheet: Sheet) {
 
 let pending: Sheet | null = null;
 let lastId = "";
+let batchRequest: {signature: string; id: string} | null = null;
 
 function Reference({
   label,
@@ -212,6 +216,11 @@ export function SceneStudio({
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [batchName, setBatchName] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [batchSlot, setBatchSlot] = useState("a_image");
+  const [batchAsset, setBatchAsset] = useState("");
+  const [report, setReport] = useState<string[]>([]);
   const [plan, setPlan] = useState<
     { seconds: number; shots: Shot[]; warnings?: string[] }[]
   >([]);
@@ -312,6 +321,7 @@ export function SceneStudio({
     const next = { ...form, ...changes };
     pending = next;
     setPreview(null);
+    setReport([]);
     setForm(next);
     setDirty(true);
     setMessage("");
@@ -371,13 +381,58 @@ export function SceneStudio({
     ([key]) =>
       (key === "b_audio" && !form.include_b_audio) || !!form.assets[key],
   );
-  function pick(key: string, id: string) {
-    const assets = { ...form.assets };
+  function pick(key: string, id: string, verified = assets.some(a => a.asset_id === id && a.verified)) {
+    const bindings = { ...form.assets };
     const reviews = { ...form.asset_reviews };
-    if (id !== assets[key]) delete reviews[key];
-    if (id) assets[key] = id;
-    else delete assets[key];
-    edit({ assets, asset_reviews: reviews });
+    if (id !== bindings[key]) delete reviews[key];
+    if (verified) reviews[key] = { sha256: id, verified: true };
+    if (id) bindings[key] = id;
+    else delete bindings[key];
+    edit({ assets: bindings, asset_reviews: reviews });
+  }
+  const visible = sheets.filter(s => !batchName || s.batch_name === batchName);
+  const chosen = sheets.filter(s => selected.includes(s.id));
+  const batchReady = chosen.length > 0 && chosen.length <= 50 && !(dirty && selected.includes(form.id));
+  async function reloadSheets() {
+    const state = await api("scene_state");
+    setSheets(state.sheets);
+    setAssets(state.assets);
+    setReport([]);
+    return state.sheets as Sheet[];
+  }
+  async function previewBatch() {
+    let fen = 0, credits = 0, count = 0;
+    const lines: string[] = [];
+    for (const sheet of chosen) {
+      try {
+        const quote = await api("scene_queue_preview", sheet, generationOptions(sheet));
+        fen += quote.total_fee_fen || 0;
+        credits += quote.total_credits || 0;
+        count++;
+        lines.push(...quote.warnings.map((w: string) => sheet.name + " · " + w));
+      } catch (e) {
+        lines.push(sheet.name + " · " + String(e));
+      }
+    }
+    setReport([`已预览 ${count}/${chosen.length} 张 · 预计 ¥${(fen / 100).toFixed(2)} + ${credits} 积分`, ...lines]);
+  }
+  async function enqueueBatch() {
+    const items = chosen.map(s => ({ sheet_id: s.id, revision: s.revision })).sort((a,b) => a.sheet_id.localeCompare(b.sheet_id));
+    const signature = JSON.stringify(items);
+    // Reuse the key if the bridge loses its reply, including after a page reload.
+    if (!batchRequest) {
+      try { batchRequest = JSON.parse(localStorage.getItem("scene-batch-request") || "null"); } catch {}
+    }
+    if (batchRequest?.signature !== signature) batchRequest = { signature, id: requestId() };
+    try { localStorage.setItem("scene-batch-request", JSON.stringify(batchRequest)); } catch {}
+    const result = await api("scene_enqueue_batch", items, {}, batchRequest.id);
+    if (result.failed.length) {
+      setReport(result.failed.map((f: any) => (sheets.find(s => s.id === f.sheet_id)?.name || f.sheet_id) + " · " + f.message));
+      return;
+    }
+    batchRequest = null;
+    try { localStorage.removeItem("scene-batch-request"); } catch {}
+    onEnqueued(result.creation_id);
   }
   function roundField(round: string, key: string, label: string) {
     return (
@@ -408,6 +463,58 @@ export function SceneStudio({
   }
   return (
     <fieldset disabled={busy} className="scene-studio">
+      <section aria-label="制作单列表">
+        <div className="row between wrap"><h2>制作单列表</h2>
+          <Button variant="outline" onClick={() => perform(async () => {
+            const result = await api("scene_import_batch_file");
+            if (!result) return;
+            const updated = await reloadSheets();
+            const first = updated.find(s => s.id === result.items[0].id);
+            if (first && !dirty) select(first);
+            setBatchName(first?.batch_name || "");
+            setSelected(result.items.map((r: any) => r.id));
+            setMessage(`已导入 ${result.count} 张制作单`);
+            setReport(result.items.flatMap((r: any) => [
+              ...r.warnings, ...r.missing_slots.map((key: string) => "待补绑 " + slots.find(s => s[0] === key)?.[1])
+            ].map(t => r.name + " · " + t)));
+          })}><Upload size={14}/>导入批量 JSON</Button>
+        </div>
+        <div className="row wrap">
+          <label>按批次筛选 <select value={batchName} onChange={e => {setBatchName(e.target.value); setSelected([]); setReport([]);}}>
+            <option value="">全部批次</option>
+            {[...new Set(sheets.map(s => s.batch_name).filter(Boolean))].map(n => <option key={n}>{n}</option>)}
+          </select></label>
+          <Button variant="outline" disabled={!visible.length} onClick={() => {setSelected(visible.map(s => s.id)); setReport([]);}}>全选当前制作单</Button>
+          <Button variant="ghost" disabled={!chosen.length} onClick={() => {setSelected([]); setReport([]);}}>清空勾选</Button>
+          <span>已选 {chosen.length} 张（每批最多 50 张入队）</span>
+        </div>
+        <div className="selected-source-list">
+          {visible.map(s => <label key={s.id}><input type="checkbox" checked={selected.includes(s.id)}
+            onChange={e => {setSelected(e.target.checked ? [...selected, s.id] : selected.filter(id => id !== s.id)); setReport([]);}}/>
+            {s.name} · {s.channel === "wan" ? "万相 3.0" : "H3"} · v{s.revision}</label>)}
+        </div>
+        <div className="row wrap">
+          <select aria-label="批量换图槽位" value={batchSlot} onChange={e => {setBatchSlot(e.target.value); setBatchAsset("");}}>
+            {slots.filter(s => s[2] === "image").map(([key,label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+          <select aria-label="批量套用图片" value={batchAsset} onChange={e => setBatchAsset(e.target.value)}>
+            <option value="">导入一张新图</option>
+            {assets.filter(a => a.kind === "image").map(a => <option key={a.asset_id} value={a.asset_id}>{a.name}</option>)}
+          </select>
+          <Button variant="outline" disabled={!chosen.length || (dirty && selected.includes(form.id))} onClick={() => perform(async () => {
+            const id = batchAsset || (await api("scene_choose_asset", batchSlot))?.asset_id;
+            if (!id) return;
+            await api("scene_apply_asset_batch", selected, batchSlot, id);
+            const updated = await reloadSheets();
+            if (selected.includes(form.id)) select(updated.find(s => s.id === form.id)!);
+            setBatchAsset(id);
+            setMessage(`已为 ${chosen.length} 张制作单套用图片`);
+          })}>批量套用图片</Button>
+          <Button variant="outline" disabled={!batchReady} onClick={() => perform(previewBatch)}>批量预览总费用与警告</Button>
+          <Button disabled={!batchReady} onClick={() => perform(enqueueBatch)}>批量送入生成队列</Button>
+        </div>
+        {report.length > 0 && <ul aria-label="批量操作明细">{report.map((line,i) => <li key={i}>{line}</li>)}</ul>}
+      </section>
       <div className="row wrap">
         <select
           aria-label="选择场景制作单"
@@ -427,6 +534,23 @@ export function SceneStudio({
           <Plus />
           新建
         </Button>
+        <Button variant="outline" disabled={!form.id} onClick={() => perform(async () => {
+          if (dirty) await save();
+          const copy = await api("scene_duplicate", form.id);
+          await reloadSheets();
+          pending = null; lastId = copy.id;
+          setForm(copy); setDirty(false); setPreview(null);
+        })}>复制当前单</Button>
+        <Button variant="outline" disabled={!form.id} onClick={() => {
+          if (window.confirm(`将「${form.name}」移入制作单回收站？`)) void perform(async () => {
+            await api("scene_delete", form.id);
+            const updated = await reloadSheets();
+            const next = updated[0] || blank();
+            pending = null; lastId = next.id;
+            setForm(next); setDirty(false); setPreview(null);
+            setSelected(selected.filter(id => id !== form.id));
+          });
+        }}>删除当前单</Button>
         <Button
           variant="outline"
           disabled={!form.name.trim()}
@@ -620,17 +744,19 @@ export function SceneStudio({
               value={form.assets[key] || ""}
               locked={
                 !!form.assets[key] &&
-                form.asset_reviews?.[key]?.sha256 === form.assets[key] &&
-                form.asset_reviews[key].verified
+                (assets.some(a => a.asset_id === form.assets[key] && a.verified) ||
+                (form.asset_reviews?.[key]?.sha256 === form.assets[key] && form.asset_reviews[key].verified))
               }
-              onVerify={() =>
+              onVerify={() => perform(async () => {
+                await api("scene_verify_asset", form.assets[key]);
+                setAssets(prev => prev.map(a => a.asset_id === form.assets[key] ? {...a, verified: true} : a));
                 edit({
                   asset_reviews: {
                     ...form.asset_reviews,
                     [key]: { sha256: form.assets[key], verified: true },
                   },
-                })
-              }
+                });
+              })}
               onPick={(id) => pick(key, id)}
               onImport={() =>
                 perform(async () => {
@@ -640,7 +766,7 @@ export function SceneStudio({
                     ...prev.filter((v) => v.asset_id !== a.asset_id),
                     a,
                   ]);
-                  pick(key, a.asset_id);
+                  pick(key, a.asset_id, a.verified);
                 })
               }
             />

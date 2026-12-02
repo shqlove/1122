@@ -1,5 +1,7 @@
 """Independent video jobs: immutable inputs, one quote and submission identity per clip."""
 import copy
+import hashlib
+import json
 import logging
 import queue
 import re
@@ -241,6 +243,7 @@ class VideoQueue:
         keys = ('channel', 'limit', 'ratio', 'resolution', 'prompt_extend', 'use_context_ir', 'include_b_audio')
         sheet = normalize_sheet({**sheet, **{k: options[k] for k in keys if k in options}})
         validate_sheet(sheet)
+        store.reviewed(sheet)
         if not all(sheet.get(k, '').strip() for k in ('a_name', 'b_name', 'setting')):
             raise ValueError('请补全两个角色名和场景设定')
         dual = sheet.get('include_b_audio', False)
@@ -254,6 +257,8 @@ class VideoQueue:
             side = {'a_image': 'a', 'b_image': 'b', 'scene_image': 'scene'}.get(key, key)
             if key in sheet['asset_reviews']:
                 reviews[side] = {'sha256': asset['asset_id'], 'clean': True}
+            else:
+                warnings.append(f"{asset['name']}：素材待核对")
             if asset['kind'] == 'audio' and sheet['channel'] == 'compshare':
                 quality = audio_quality(Path(asset['path']), self.service.config)
                 warnings.extend(f"{asset['name']}：{w}" for w in quality['warnings'])
@@ -295,6 +300,84 @@ class VideoQueue:
         return self._scene_plan(sheet_store, sheet, options)[2]
 
     def create_from_scene_sheet(self, sheet_store, sheet, options):
+        jobs = self._freeze_scene(sheet_store, sheet, options)
+        self._publish_scenes(jobs)
+        return {'batch_id': jobs[0]['video_job']['batch_id'], 'job_ids': [job['id'] for job in jobs]}
+
+    def create_scene_batch(self, store, items, options=None, request_id=None):
+        options = dict(options or {})
+        request_id = request_id or options.pop('request_id', None) or uuid.uuid4().hex
+        if not isinstance(request_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', request_id):
+            raise ValueError('批量请求编号无效')
+        if not isinstance(items, list) or not 1 <= len(items) <= 50:
+            raise ValueError('每批请选择 1–50 张制作单')
+        if any(not isinstance(i, dict) or not isinstance(i.get('sheet_id'), str) or
+               type(i.get('revision')) is not int for i in items):
+            raise ValueError('请提供制作单编号和版本')
+        if len({i['sheet_id'] for i in items}) != len(items):
+            raise ValueError('制作单重复')
+        signature = hashlib.sha256(json.dumps([items, options], sort_keys=True).encode()).hexdigest()
+        first_id = uuid.uuid5(uuid.NAMESPACE_URL, 'scene-batch/' + request_id).hex
+        with workflow_lock(store.folder):
+            try:
+                receipt = self.service.projects.get(first_id)['scene_batch_receipt']
+            except ValueError:  # No job has been committed for this request.
+                receipt = None
+            if receipt:
+                if receipt['signature'] != signature:
+                    raise ValueError('请求编号已用于其他版本或参数')
+                return receipt['result']
+            creation_id = uuid.uuid4().hex
+            result = {'creation_id': creation_id, 'batch_ids': [], 'job_ids': [], 'failed': []}
+            jobs = []
+            committed = False
+            try:
+                for item in items:
+                    try:
+                        sheet = store.load(item['sheet_id'])
+                        if sheet['revision'] != item['revision']:
+                            raise ValueError('制作单已变化，请重新载入')
+                        parts = self._freeze_scene(store, sheet, options, creation_id,
+                                                   first_id if not jobs else None)
+                    except (ValueError, RuntimeError, OSError, KeyError) as exc:
+                        result['failed'].append({'sheet_id': item['sheet_id'], 'message': str(exc)})
+                        continue
+                    jobs.extend(parts)
+                    result['batch_ids'].append(parts[0]['video_job']['batch_id'])
+                    result['job_ids'].extend(p['id'] for p in parts)
+                if len(jobs) > 500:
+                    raise ValueError('每次最多确认 500 段，请减少制作单')
+                if result['failed']:
+                    return dict(result, creation_id=None, batch_ids=[], job_ids=[])
+                # The receipt and every independent segment are committed in one SQLite transaction.
+                jobs[0]['scene_batch_receipt'] = {'signature': signature, 'result': result}
+                self.service.projects.save_many(jobs)
+                committed = True
+            finally:
+                if not committed:
+                    self._discard_frozen(jobs)
+            self._start_scene_quotes(jobs)
+            return result
+
+    @staticmethod
+    def _discard_frozen(jobs):
+        for folder in {Path(job['directory']).parent for job in jobs}:
+            shutil.rmtree(folder)
+
+    def _publish_scenes(self, jobs):
+        try:
+            self.service.projects.save_many(jobs)
+        except Exception:
+            self._discard_frozen(jobs)
+            raise
+        self._start_scene_quotes(jobs)
+
+    def _start_scene_quotes(self, jobs):
+        for job in jobs:
+            jid = job['id']
+            self._start(jid, lambda jid=jid: self._prepare(jid))
+
+    def _freeze_scene(self, sheet_store, sheet, options, creation_id=None, first_id=None):
         source, config, preview = self._scene_plan(sheet_store, sheet, options)
         batch_id = uuid.uuid4().hex
         folder = self.service.projects.root / batch_id
@@ -303,7 +386,7 @@ class VideoQueue:
         group = source['groups'][0]
         try:
             for index, part in enumerate(preview['segments'], 1):
-                jid = uuid.uuid4().hex
+                jid = first_id if index == 1 and first_id else uuid.uuid4().hex
                 target = folder / jid
                 target.mkdir()
                 frozen = self._copy_group(source, group, target)
@@ -312,7 +395,8 @@ class VideoQueue:
                 generation = dict(config, duration=part['duration'], global_prompt=prompt)
                 job = {'id': jid, 'name': sheet['name'], 'directory': str(target), 'created_at': time.time(),
                        'phase': 'review', 'analysis_filter': {}, 'groups': [frozen], 'generation': generation,
-                       'video_job': {'batch_id': batch_id, 'scene_sheet_id': sheet['id'], 'sheet_revision': sheet['revision'],
+                       'video_job': {'batch_id': batch_id, 'creation_id': creation_id,
+                                     'scene_sheet_id': sheet['id'], 'sheet_revision': sheet['revision'],
                                      'source_project_id': 'scene-' + sheet['id'], 'source_project_name': sheet['name'],
                                      'source_group_id': group['id'], 'group_number': 1, 'part': index,
                                      'part_count': len(preview['segments']), 'voice_source': 'group',
@@ -329,14 +413,10 @@ class VideoQueue:
                 else:
                     self.api.flow.h3.inputs(job, frozen)
                 jobs.append(job)
-            self.service.projects.save_many(jobs)
         except Exception:
             shutil.rmtree(folder)
             raise
-        for job in jobs:
-            jid = job['id']
-            self._start(jid, lambda jid=jid: self._prepare(jid))
-        return {'batch_id': batch_id, 'job_ids': [j['id'] for j in jobs]}
+        return jobs
 
     def _prepare(self, jid):
         with workflow_lock(Path(self.service.projects.get(jid)['directory'])):

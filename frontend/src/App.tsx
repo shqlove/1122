@@ -1918,13 +1918,17 @@ function postEligible(v: any) {
   return v.kind === "generation" && (!!v.archive_path || (v.model === wanModel && v.available));
 }
 
-function is2K(v: any) {
+function dimensions(v: any) {
   const resolution = String(v.resolution || "");
   const size = resolution.match(/(\d+)\s*[x×]\s*(\d+)/i);
   const w = Number(v.width || size?.[1]), h = Number(v.height || size?.[2]);
-  if (!(w && h)) return /^(2k|1440p)$/i.test(resolution);
-  const short = Math.min(w, h), long = Math.max(w, h);
-  return (short >= 1440 && short < 2160 && long < 3840) || (long === 2048 && short >= 1080);
+  return { short: Math.min(w, h), long: Math.max(w, h) };
+}
+
+function is2K(v: any) {
+  const { short, long } = dimensions(v);
+  if (!short) return /^(2k|1440p)$/i.test(String(v.resolution));
+  return short < 2160 && long < 3840 && (short >= 1440 || (long >= 1920 && short >= 1080));
 }
 
 function postVersion(v: any) {
@@ -1971,7 +1975,9 @@ function Post() {
   const items = candidates.filter((v: any) => {
     const source = byId.get(v.source_id) || v;
     if ((!showParts && (source.assembly_id || source.segment?.count > 1)) || (scope !== "all" && v.project_id !== scope)) return false;
-    if (filter.includes("2k") && ((v.source_kind || source.kind) !== "upscale" || !is2K(v))) return false;
+    if (filter.includes("2k") && (v.source_kind || source.kind) !== "upscale") return false;
+    if (filter === "2k" && !is2K(v)) return false;
+    if (filter === "pending2k" && dimensions(v).short < 720) return false;
     if (filter.startsWith("pending")) {
       if (postFor(v)?.status === "complete") return false;
       if (v.kind === "post" && (rawKeys.has(v.source_id) || rawKeys.has(v.source_path) ||
@@ -2027,7 +2033,7 @@ function Post() {
       <div className="toolbar wrap">
         <Input aria-label="搜索后期视频" placeholder="搜索片名、版本或文件名" value={search} onChange={e => {setSearch(e.target.value); setPostIds([]);}} />
         <Select aria-label="后期版本筛选" value={filter} onChange={(e: any) => {setFilter(e.target.value); setPostIds([]);}}>
-          <option value="pending2k">待后期 · 2K 超清（推荐）</option>
+          <option value="pending2k">待后期 · 高清与超清衍生版（推荐）</option>
           <option value="pending">全部待后期</option>
           <option value="2k">仅 2K 超清</option>
           <option value="all">全部可后期（含已完成）</option>

@@ -117,7 +117,41 @@ const assert = require("node:assert/strict");
                 items.push(version);
                 return version;
               }
-              if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:[]};
+              if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:window.__sceneAssets || []};
+              if(name === "scene_verify_asset") return args[0];
+              if(name === "scene_import_batch_file") {
+                const rows = ['甲','乙'].map((n,i)=>({...window.__sceneSheets[0],id:'batch-'+i,revision:1,
+                  batch_name:'换装茶楼',name:'茶楼'+n,channel:i?'wan':'compshare'}));
+                window.__sceneSheets.push(...rows);
+                return {count:2,items:rows.map(s=>({id:s.id,name:s.name,missing_slots:['scene_image'],warnings:[]}))};
+              }
+              if(name === "scene_apply_asset_batch") {
+                for(const s of window.__sceneSheets.filter(s=>args[0].includes(s.id))) {
+                  s.assets={...s.assets,[args[1]]:args[2]}; s.revision++;
+                }
+                return {count:args[0].length};
+              }
+              if(name === "scene_duplicate") {
+                const s=window.__sceneSheets.find(s=>s.id===args[0]);
+                const copy={...s,id:'copy',name:s.name+'（副本）',revision:1};
+                window.__sceneSheets.push(copy); return copy;
+              }
+              if(name === "scene_delete") {
+                window.__sceneSheets=window.__sceneSheets.filter(s=>s.id!==args[0]); return true;
+              }
+              if(name === "scene_enqueue_batch") {
+                const creation_id='scene-merged';
+                if(!window.__batchRetried){window.__batchRetried=true;throw Error('模拟桥接中断');}
+                for(const item of args[0]) {
+                  const s=window.__sceneSheets.find(s=>s.id===item.sheet_id);
+                  const wan=s.channel==='wan';
+                  window.__videoJobs.push({id:'job-'+s.id,batch_id:s.id,creation_id,scene_sheet_id:s.id,
+                    source_project_name:s.name,model:wan?'wan3.0-video':'MiniMax-H3',group_number:1,part:1,part_count:1,
+                    prompt:s.name,phase:'awaiting_approval',references:[],card:{id:'card-'+s.id,provider:s.channel,
+                      ceiling:wan?840:70,available_credits:100,sufficient:true}});
+                }
+                return {creation_id,failed:[]};
+              }
               if(name === "scene_image_prompts") return {a:"主角三视图",b:"配角三视图",scene:"无人空镜"};
               if(name === "scene_choose_asset") {
                 const key = args[0];
@@ -1215,6 +1249,49 @@ const assert = require("node:assert/strict");
   assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_video_approve_batch').at(-1)),
     ['workbench_video_approve_batch',[{job_id:'scene-wan',card_id:'scene-card',ceiling:840}],'scene-wan-batch']);
   console.log('PASS: Wan scene defaults, five reference previews, CNY estimate and exact approval');
+  const batchStart = await page.evaluate(()=>window.__calls.length);
+  await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
+  await page.getByRole('button',{name:'导入批量 JSON'}).click();
+  await page.getByText('已导入 2 张制作单',{exact:true}).waitFor();
+  const list = page.getByRole('region',{name:'制作单列表'});
+  assert.equal(await list.locator('input:checked').count(),2);
+  assert.equal(await list.getByLabel('按批次筛选').inputValue(),'换装茶楼');
+  await list.getByText('茶楼甲 · 待补绑 统一场景图').waitFor();
+  await page.getByRole('button',{name:'复制当前单'}).click();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="选择场景制作单"]').value==='copy');
+  page.once('dialog',d=>d.accept());
+  await page.getByRole('button',{name:'删除当前单'}).click();
+  await page.waitForFunction(()=>!document.querySelector('[aria-label="选择场景制作单"] option[value="copy"]'));
+  await list.getByLabel('批量换图槽位').selectOption('scene_image');
+  await list.getByRole('button',{name:'批量套用图片'}).click();
+  await page.getByText('已为 2 张制作单套用图片').waitFor();
+  await list.getByRole('button',{name:'批量预览总费用与警告'}).click();
+  await list.getByText('已预览 2/2 张 · 预计 ¥8.40 + 70 积分').waitFor();
+  await list.getByRole('button',{name:'批量送入生成队列'}).click();
+  await page.getByText('模拟桥接中断',{exact:true}).waitFor();
+  await list.getByRole('button',{name:'批量送入生成队列'}).click();
+  await page.getByRole('heading',{name:'2 个完整视频 · 2 段'}).waitFor();
+  await page.getByRole('button',{name:'另建批次'}).click();
+  const drafts=page.getByRole('region',{name:'待确认费用的草稿批次'});
+  const merged=drafts.locator('.row').filter({hasText:'待确认 2 段'}).filter({hasText:'茶楼'});
+  assert.match(await merged.innerText(),/2 条/);
+  await merged.getByRole('button',{name:'去核对费用'}).click();
+  await page.getByRole('button',{name:/核对本批费用/}).click();
+  const batchCalls=await page.evaluate(n=>window.__calls.slice(n),batchStart);
+  const requests=batchCalls.filter(c=>c[0]==='scene_enqueue_batch');
+  assert.equal(requests.length,2);
+  assert.deepEqual(requests[0],requests[1]);
+  assert.deepEqual(requests[0][1],[{sheet_id:'batch-0',revision:2},{sheet_id:'batch-1',revision:2}]);
+  assert.ok(!batchCalls.some(c=>c[0]==='workbench_video_approve_batch'));
+  const batchDialog=page.getByRole('dialog');
+  await batchDialog.getByText(/合计 ¥8.40/).first().waitFor();
+  await batchDialog.getByRole('button',{name:/确认生成本批/}).click();
+  await batchDialog.waitFor({state:'hidden'});
+  const approvals=await page.evaluate(n=>window.__calls.slice(n).filter(c=>c[0]==='workbench_video_approve_batch'),batchStart);
+  assert.equal(approvals.length,1);
+  assert.equal(approvals[0][2],'scene-merged');
+  assert.deepEqual(approvals[0][1].map(c=>c.ceiling).sort((a,b)=>a-b),[70,840]);
+  console.log('PASS: mixed scene batch import, copy, trash, shared image, preview, retry, draft discovery and one exact approval');
   await page.getByRole('button', {name:'原片库', exact:true}).click();
   await page.evaluate(()=>{window.__wanLibrary=true;});
   await page.getByRole('button',{name:'刷新总览'}).click();
@@ -1240,8 +1317,8 @@ const assert = require("node:assert/strict");
       {...base,id:'native',kind:'generation',model:'wan3.0-video',path:'2K原片.mp4'},
       {...base,id:'old2k',path:'旧版.mp4'},
       {...base,id:'old-export',kind:'post',source_kind:'upscale',source_id:'old2k',source_path:'旧版.mp4',status:'complete',captions:true},
-      {...base,id:'ready2k',path:'WINK_ABC.mp4'},
-      {...base,id:'other2k',project_id:'scene-other',project_name:'换座位',path:'other.mp4'}
+      {...base,id:'ready2k',width:1920,height:1438,path:'WINK_ABC.mp4'},
+      {...base,id:'other2k',project_id:'scene-other',project_name:'换座位',width:1480,height:1108,path:'other.mp4'}
     ];
   });
   await page.getByRole('button',{name:'刷新总览'}).click();
@@ -1265,6 +1342,7 @@ const assert = require("node:assert/strict");
   assert.equal(await page.locator('.table-row').count(),5);
   await postFilter.selectOption('2k');
   assert.equal(await page.locator('.table-row').count(),3);
+  assert.match(await page.locator('.table-row').allInnerTexts().then(rows=>rows.join(' ')),/1920.*1438/);
   await postFilter.selectOption('all');
   await page.getByRole('button',{name:'编辑字幕',exact:true}).and(page.locator('button:enabled')).last().click();
   await page.getByRole('heading',{name:'换牌桌 · 编辑字幕'}).waitFor();

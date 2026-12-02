@@ -235,18 +235,145 @@ class SceneSheets:
         self.folder = Path(root) / 'scene-sheets'
         self.folder.mkdir(parents=True, exist_ok=True)
         self.assets = self.folder / 'assets'
+        self.batches = self.folder / 'batches'
+        self.review_file = self.assets / 'reviews' / 'verified_sha256.json'
+
+    def verified(self):
+        return set(json.loads(self.review_file.read_text('utf8'))) if self.review_file.exists() else set()
+
+    def verify_asset(self, asset_id):
+        from .workbench import save_json
+        with workflow_lock(self.folder):
+            self._local_asset(asset_id)
+            verified = self.verified()
+            verified.add(asset_id)
+            save_json(self.review_file, sorted(verified))
+        return asset_id
+
+    def _local_asset(self, asset_id, kind=None):
+        asset = next((a for a in catalog(self.assets) if a['asset_id'] == asset_id), None)
+        if not asset or (kind and asset['kind'] != kind):
+            raise ValueError('本地素材缺失或类型不匹配，请重新选择素材')
+        path = Path(asset['path']).resolve(strict=True)
+        if not path.is_relative_to(self.assets.resolve()) or file_digest(path) != asset_id:
+            raise ValueError('素材文件已变化，请重新导入')
+        return asset
+
+    def reviewed(self, sheet, verified=None):
+        if verified is None:
+            verified = self.verified()
+        sheet['asset_reviews'].update({k: {'sha256': v, 'verified': True}
+                                       for k, v in sheet['assets'].items() if v in verified})
+        return sheet
+
+    def _path(self, key):
+        if not isinstance(key, str) or not re.fullmatch('[0-9a-f]{32}', key):
+            raise ValueError('制作单编号无效')
+        name = key + '.json'
+        return next(self.batches.glob('*/' + name), self.folder / name)
 
     def sheets(self):
-        return [normalize_sheet(json.loads(p.read_text('utf8'))) for p in sorted(self.folder.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)]
+        paths = [*self.folder.glob('*.json'), *self.batches.glob('*/*.json')]
+        verified = self.verified()
+        return [self.reviewed(normalize_sheet(json.loads(p.read_text('utf8'))), verified)
+                for p in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True)]
+
+    def import_batch(self, payload):
+        from .workbench import save_json
+        if isinstance(payload, str):
+            payload = json.loads(payload.lstrip('\ufeff'))
+        wrapped = isinstance(payload, dict) and 'sheets' in payload
+        if wrapped and (type(payload.get('schema_version')) is not int or payload['schema_version'] != 1):
+            raise ValueError('请选择 schema_version 为 1 的批量制作单')
+        rows = payload['sheets'] if wrapped else payload if isinstance(payload, list) else [payload]
+        if not isinstance(rows, list) or not rows:
+            raise ValueError('批量制作单不能为空')
+        batch_name = payload.get('batch_name', '') if wrapped else ''
+        if not isinstance(batch_name, str):
+            raise ValueError('批次名称须为文字')
+        with workflow_lock(self.folder):
+            local = {a['asset_id']: a for a in catalog(self.assets)}
+            verified = self.verified()
+            sheets, details = [], []
+            checked = set()
+            for index, raw in enumerate(rows, 1):
+                try:
+                    sheet = normalize_sheet({'channel': 'wan', **raw, 'id': uuid.uuid4().hex, 'revision': 1})
+                    sheet['batch_name'] = batch_name or sheet.get('batch_name', '')
+                    if not isinstance(sheet['batch_name'], str):
+                        raise ValueError('批次名称须为文字')
+                    if any(not isinstance(sheet.get(k), str) or not sheet[k].strip()
+                           for k in ('a_name', 'b_name', 'setting')):
+                        raise ValueError('请补全两个角色名和场景设定')
+                    validate_sheet(sheet)
+                    parts = plan_segments(sheet)
+                    if wrapped and any(s['seconds'] <= 1.5 or
+                                       (s['text'].strip() and s['focus'] not in (s['speaker'], 'AB'))
+                                       for s in sheet['shots']):
+                        raise ValueError('分镜须大于 1.5 秒，有台词时焦点须包含说话人')
+                    self.reviewed(sheet, verified)
+                    missing = []
+                    for slot, (_, kind) in SLOTS.items():
+                        asset_id = sheet['assets'].get(slot)
+                        if local.get(asset_id, {}).get('kind') != kind:
+                            sheet['asset_reviews'].pop(slot, None)
+                            if slot != 'b_audio' or sheet.get('include_b_audio'):
+                                missing.append(slot)
+                        elif slot in sheet['asset_reviews'] and asset_id not in checked:
+                            self._local_asset(asset_id, kind)
+                            checked.add(asset_id)
+                    sheets.append(sheet)
+                    details.append({'id': sheet['id'], 'name': sheet['name'], 'missing_slots': missing,
+                                    'warnings': [w for part in parts for w in part['warnings']]})
+                except (KeyError, AttributeError, TypeError, ValueError) as exc:
+                    raise ValueError(f'第 {index} 张制作单：{exc}') from exc
+            # A directory rename publishes all sheets at once, including across a process interruption.
+            self.batches.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.folder) as staging:
+                folder = Path(staging) / 'sheets'
+                folder.mkdir()
+                for sheet in sheets:
+                    (folder / (sheet['id'] + '.json')).write_text(json.dumps(sheet, ensure_ascii=False), 'utf8')
+                if wrapped:
+                    metadata = {k: v for k, v in payload.items() if k != 'sheets'}
+                    save_json(folder / 'metadata' / 'batch.json', metadata)
+                if checked - verified:
+                    save_json(self.review_file, sorted(verified | checked))
+                folder.rename(self.batches / uuid.uuid4().hex)
+        return {'count': len(sheets), 'items': details}
+
+    def duplicate(self, key):
+        with workflow_lock(self.folder):
+            sheet = self.load(key)
+            return self.save(dict(sheet, id='', revision=0, name=sheet['name'] + '（副本）'))
+
+    def delete(self, key):
+        with workflow_lock(self.folder):
+            path = self._path(key)
+            trash = self.folder / 'trash'
+            trash.mkdir(exist_ok=True)
+            path.rename(trash / path.name)
+        return True
+
+    def apply_asset_batch(self, sheet_ids, slot, asset_id):
+        if slot not in SLOTS or not isinstance(sheet_ids, list) or not sheet_ids or len(set(sheet_ids)) != len(sheet_ids):
+            raise ValueError('请选择制作单和素材槽位')
+        with workflow_lock(self.folder):
+            self._local_asset(asset_id, SLOTS[slot][1])
+            sheets = [self.load(key) for key in sheet_ids]
+            for sheet in sheets:
+                if sheet['assets'].get(slot) != asset_id:
+                    sheet['assets'][slot] = asset_id
+                    self.save(sheet)
+        return {'count': len(sheets)}
 
     def save(self, data):
         data = normalize_sheet(data)
         validate_sheet(data)
         key = data.get('id') or uuid.uuid4().hex
-        if not re.fullmatch('[0-9a-f]{32}', key):
-            raise ValueError('制作单编号无效')
-        target = self.folder / (key + '.json')
         with workflow_lock(self.folder):
+            target = self._path(key)
+            self.reviewed(data)
             old = json.loads(target.read_text('utf8')) if target.exists() else {}
             revision = old.get('revision', 0)
             if revision != data['revision'] or (data.get('id') and not old):
@@ -263,12 +390,13 @@ class SceneSheets:
         return saved
 
     def load(self, sheet_id):
-        if not isinstance(sheet_id, str) or not re.fullmatch('[0-9a-f]{32}', sheet_id):
-            raise ValueError('制作单编号无效')
-        return normalize_sheet(json.loads((self.folder / (sheet_id + '.json')).read_text('utf8')))
+        return self.reviewed(normalize_sheet(json.loads(self._path(sheet_id).read_text('utf8'))))
 
     def at_revision(self, sheet_id, revision=None):
-        sheet = self.load(sheet_id)
+        try:
+            sheet = self.load(sheet_id)
+        except FileNotFoundError:
+            sheet = normalize_sheet(json.loads((self.folder / 'trash' / (sheet_id + '.json')).read_text('utf8')))
         if revision is None or sheet['revision'] == revision:
             return sheet
         if type(revision) is int:
@@ -298,7 +426,9 @@ class SceneSheets:
 
     def asset_catalog(self, config):
         records = catalog(self.assets)
+        verified = self.verified()
         for asset in records:
+            asset['verified'] = asset['asset_id'] in verified
             if asset['kind'] == 'audio' and 'speech_seconds' not in asset:
                 try:
                     asset.update(audio_quality(Path(asset['path']), config))
