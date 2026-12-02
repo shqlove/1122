@@ -7,6 +7,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from functools import lru_cache
 
 from . import aliyun_asr
 from .media import extract_frame, probe
@@ -84,6 +85,12 @@ def library_versions(root):
     return items
 
 
+@lru_cache(maxsize=2048)
+def _library_digest(path, size, mtime_ns):
+    """Cache only the library display lookup. Paid operations verify the bytes again."""
+    return file_digest(path)
+
+
 class SceneQC:
     def __init__(self, root, config):
         self.root = Path(root)
@@ -102,6 +109,21 @@ class SceneQC:
     def _record_path(self, target):
         key = hashlib.sha256((target['id'] + target['sha256']).encode()).hexdigest()
         return self.folder / (key + '.json')
+
+    def library_record(self, item, has_ledgers):
+        sha = item.get('sha256')
+        if not sha and has_ledgers and item.get('available'):
+            path = Path(item['path'])
+            try:
+                stat = path.stat()
+                sha = _library_digest(path, stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                return {}
+        if sha:
+            ledger = self._record_path({'id': item['id'], 'sha256': sha})
+            if ledger.is_file():
+                return read_json(ledger)
+        return {}
 
     def record(self, target):
         path = self._record_path(target)
@@ -127,9 +149,10 @@ class SceneQC:
                         if row['end'] > duration:
                             row['end'] = duration
                             row['timecode'] = f"{row['start']:04.1f}-{duration:04.1f}"
-                if target.get('kind') == 'repair' and target.get('start') is not None and target.get('end') is not None:
+                if target.get('kind') == 'repair':
+                    windows = target.get('windows') or ([target] if target.get('start') is not None else [])
                     for row in record['lines']:
-                        if row['start'] < target['end'] and target['start'] < row['end']:
+                        if any(row['start'] < w['end'] and w['start'] < row['end'] for w in windows):
                             row['status'] = 'attention'
                             row['reason'] = '；'.join(filter(None, [row['reason'], '已修音，待复听确认']))
         if record.get('asr'):
@@ -146,6 +169,11 @@ class SceneQC:
                     data[k] not in ('pending', 'pass', 'needs_work') for k in DIMENSIONS):
                 raise ValueError('质检结论无效')
             lines = checked_lines(data['lines'], target['duration'])
+            previous = {r['id']: r for r in old['lines']}
+            for line in lines:
+                prior = previous.get(line['id'], {})
+                if prior.get('source') == 'ai_triage' and all(prior.get(k) == line[k] for k in ('status', 'reason')):
+                    line['source'] = 'ai_triage'
             sheet_id = target.get('scene_sheet_id') or data.get('scene_sheet_id')
             if sheet_id:
                 SceneSheets(self.root).at_revision(sheet_id)
@@ -172,7 +200,24 @@ class SceneQC:
             offset += part['duration']
         return lines
 
-    def transcribe(self, target):
+    def asr_ranges(self, target):
+        return [(start, min(start + 180, target['duration']))
+                for start in range(0, math.ceil(target['duration']), 180)]
+
+    def saved_asr(self, target):
+        path = self.folder / 'asr' / target['sha256'] / 'transcript.json'
+        result = read_json(path) if path.is_file() else self.record(target).get('asr')
+        if result and result.get('sha256') == target['sha256'] and isinstance(result.get('text'), str):
+            return {**result, 'cached': True}
+
+    def missing_asr_ranges(self, target):
+        if not target['has_audio'] or self.saved_asr(target):
+            return []
+        caches = [self.root / 'asr-results', *self.root.glob('*/asr-results')]
+        return [(a,b) for a,b in self.asr_ranges(target) if not aliyun_asr.cached_result(
+            aliyun_asr.cache_identity(self.config, target['sha256'], a, b), caches)]
+
+    def transcribe(self, target, allowed_ranges=None):
         self.folder.mkdir(exist_ok=True)
         # Keep network work outside the ledger write lock. Merge into the latest revision.
         lock_dir = self.folder / 'asr' / target['sha256']
@@ -180,20 +225,23 @@ class SceneQC:
         cache = self.root / 'asr-results'
         historical = tuple(self.root.glob('*/asr-results'))
         with workflow_lock(lock_dir):
-            if target['duration'] <= 180:
-                result = aliyun_asr.transcribe(self.config, target['path'], cache, alternate_caches=historical)
-            else:
+            result = self.saved_asr(target)
+            if not result:
                 parts = []
-                for start in range(0, math.ceil(target['duration']), 180):
-                    part = aliyun_asr.transcribe(self.config, target['path'], cache, start, min(start + 180, target['duration']),
-                                                 alternate_caches=historical)
+                for start, end in self.asr_ranges(target):
+                    bounds = (start, end) if target['duration'] > 180 else ()
+                    guard = {} if allowed_ranges is None else {
+                        'cached_only': [start, end] not in allowed_ranges, 'expected_sha': target['sha256']}
+                    part = aliyun_asr.transcribe(self.config, target['path'], cache, *bounds,
+                                                 alternate_caches=historical, **guard)
                     if part['sha256'] != target['sha256']:
                         raise ValueError('视频在分段识别期间发生变化')
                     parts.append(part)
-                result = {'text': ''.join(p['text'] for p in parts), 'sha256': target['sha256'], 'parts': parts,
+                result = parts[0] if len(parts) == 1 else {'text': ''.join(p['text'] for p in parts), 'sha256': target['sha256'], 'parts': parts,
                           'timestamp_type': 'clip_bounds_only', 'cached': all(p['cached'] for p in parts)}
-        if result.get('sha256') != target['sha256'] or file_digest(Path(target['path'])) != target['sha256']:
-            raise ValueError('视频在识别期间发生变化')
+            if result.get('sha256') != target['sha256'] or file_digest(Path(target['path'])) != target['sha256']:
+                raise ValueError('视频在识别期间发生变化')
+            save_json(lock_dir / 'transcript.json', result)
         with workflow_lock(self.folder):
             record = self.record(target)
             record.update(asr=result, revision=record['revision'] + 1)

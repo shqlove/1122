@@ -51,6 +51,7 @@ import { DouyinPublish } from "./DouyinPublish";
 import { PublishedCleanup } from "./PublishedCleanup";
 import { VideoProgress } from "./VideoProgress";
 import { SceneQcPanel } from "./SceneQcPanel";
+import { BatchTriage, triageNames } from "./BatchTriage";
 import { SceneStudio } from "./SceneStudio";
 
 const Context = createContext<any>(null);
@@ -382,7 +383,8 @@ export default function App() {
         onClick={() => {
           if (id === "raw") return openRaw();
           if (id === "overview") {
-            setOverview((v:any) => ({...v, tab:"groups", filter:"all"}));
+            setOverview((v:any) => ({...v, tab:"groups", filter:"all",
+              project:lib.projects.some((p:any)=>p.id===v.project) ? v.project : "all"}));
           }
           setPage(id);
         }}>
@@ -607,22 +609,37 @@ const bridgeKinds = ["assembly", "external", "repair", "upscale"];
 
 function Overview() {
   const [qcId, setQcId] = useState("");
-  const { page, lib, overview: view, setOverview, goSource, goPost, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
+  const { page, lib, overview: view, setOverview, goSource, goPost, setPostIds, setPage, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
+  const raw = page === "raw";
+  const [latestOnly, setLatestOnly] = useState(true);
+  const sceneProjects = raw ? lib.scene_projects || [] : [];
+  const batchNames = [...new Set<string>(sceneProjects.map((s:any)=>s.batch_name).filter(Boolean))];
+  const addToPost = (id: string, navigate: boolean) => {
+    setPostIds((old: string[]) => [...new Set([...old, id])]);
+    if (navigate) setPage("post");
+  };
   const [batchAction,setBatchAction] = useState<string | null>(null), [batchResult,setBatchResult] = useState("");
   const [operating,setOperating] = useState(false);
   const [groupActionTarget,setGroupActionTarget] = useState<any>(null);
   const [detail, setDetail] = useState<any>(null), [imageDetail, setImageDetail] = useState<any>(null);
-  const change = (values: any) => setOverview((old: any) => ({...old, ...values, limit: values.limit || 24}));
+  const change = (values: any) => setOverview((old: any) => ({...old,
+    ...(raw && ("project" in values || "filter" in values || "search" in values) ? {videos: []} : {}),
+    ...values, limit: values.limit || 24}));
   const allGroups = lib.groups || [];
   const groups = allGroups.filter((g:any)=>view.filter==="trash" ? g.trashed : !g.trashed);
   const videos = lib.items.filter((v: any) => ["generation", ...bridgeKinds].includes(v.kind) && ["downloaded", "completed"].includes(v.status) && (view.filter==="trash"?v.trashed:!v.trashed));
-  const matches = (v: any) => (view.project === "all" || v.project_id === view.project) &&
+  const matches = (v: any) => (view.project === "all" || v.project_id === view.project ||
+    sceneProjects.some((s:any)=>(s.id===v.project_id || s.id==="scene-"+v.qc_scene_sheet_id) &&
+      (view.project===s.id || view.project==="batch:"+s.batch_name))) &&
     `${v.project_name} ${v.group_number} ${v.person_a || ""} ${v.person_b || ""} ${v.submit_id || ""}`.toLowerCase().includes(view.search.trim().toLowerCase());
   const filteredGroups = groups.filter((g: any) => matches(g) && (view.filter === "all" || view.filter === "trash" ||
     (view.filter === "ready" && !g.needs_review && g.clean_reviewed) ||
     (view.filter === "generated" && g.generated > 0) || (view.filter === "unmade" && !g.generated) ||
     (view.filter === "review" && g.needs_review) || (view.filter === "clean" && g.clean_reviewed)));
-  const filteredVideos = videos.filter((v: any) => (view.filter === "single" || view.filter === "trash" || !v.assembly_id) && matches(v) && (view.filter === "all" || view.filter === "trash" ||
+  const filteredVideos = videos.filter((v: any) => (!raw || !latestOnly || view.filter === "trash" || (v.is_latest_version ?? !v.has_children)) &&
+    (view.filter === "single" || view.filter === "trash" || !v.assembly_id) && matches(v) && (view.filter === "all" || view.filter === "trash" ||
+    (raw && (v.ai_triage === view.filter || (v.qc_status || "pending") === view.filter || v.kind === view.filter ||
+      (view.filter === "2k" && v.kind === "upscale" && is2K(v)) || (view.filter === "wan" && v.model === wanModel))) ||
     (view.filter === "single" && v.kind === "generation") || (view.filter === "assembly" && v.kind === "assembly") ||
     (view.filter === "ir_on" && v.context_ir === true) || (view.filter === "ir_off" && v.context_ir === false)));
   const pickedGroups = groups.filter((g: any) => view.picked.includes(g.id));
@@ -659,9 +676,12 @@ function Overview() {
       <Input aria-label="搜索全部素材" placeholder="搜索集数、人物、组号或任务编号" value={view.search} onChange={e => change({search: e.target.value})} />
       <Select aria-label="素材项目筛选" value={view.project} onChange={(e: any) => change({project: e.target.value})}>
         <option value="all">全部项目</option>{lib.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        {sceneProjects.map((s:any)=><option key={s.id} value={s.id}>{s.name}</option>)}
+        {batchNames.map(n=><option key={n} value={"batch:"+n}>批次 · {n}</option>)}
       </Select>
       <Select aria-label="素材状态筛选" value={view.filter} onChange={(e: any) => change({filter: e.target.value, ...((e.target.value==="trash")!==(view.filter==="trash")?{picked:[],videos:[]}: {})})}>
         <option value="all">全部状态</option><option value="trash">回收站</option>
+        {raw && Object.entries({pending:"待质检",...triageNames,approved:"质检已通过",repair:"已修音","2k":"2K 超清",wan:"万相 3.0"}).map(([key,label])=><option key={key} value={key}>{label}</option>)}
         {view.tab === "groups" ? <><option value="ready">可生成</option><option value="generated">已生成过视频</option><option value="unmade">尚未生成</option><option value="review">人物待确认</option><option value="clean">清理检查已通过</option></> :
           <><option value="single">分段 / 单条原片</option><option value="assembly">完整拼接视频</option><option value="ir_on">Context-IR 开启</option><option value="ir_off">Context-IR 关闭</option></>}
       </Select>
@@ -700,13 +720,18 @@ function Overview() {
           </div>
         </CardContent></Card>)}</div>
     </> : <>
+      {raw && <>
+        <label className="check-label"><input type="checkbox" checked={latestOnly} onChange={e=>{setLatestOnly(e.target.checked);change({videos:[]});}}/>仅显示每条最新终版（隐藏已替代父版本）</label>
+        <Button variant="outline" disabled={!filteredVideos.length} onClick={()=>change({videos:filteredVideos.filter((v:any)=>v.available || v.trashed).map((v:any)=>v.id)})}>全选当前筛选结果</Button>
+        {view.filter !== "trash" && <BatchTriage ids={view.videos} refresh={refresh}/>}
+      </>}
       <div className="section-heading wrap"><h2>生成视频 <span>{filteredVideos.length} 条</span></h2><div className="row wrap">
         <Button variant="outline" onClick={() => act(async () => { const item = await api("qc_import_external"); if (item) { setQcId(item.id); await refresh(true); } })}>导入外部原片做质检</Button>
         <Button variant="ghost" onClick={() => change({videos: []})}>清空选择</Button>
-        <Button disabled={!view.videos.length || view.filter==="trash"} onClick={() => goPost(view.videos)}>选中 {view.videos.length} 条送后期</Button>
+        <Button disabled={!view.videos.length || view.filter==="trash" || (raw && videos.some((v:any)=>view.videos.includes(v.id) && !postEligible(v)))} onClick={() => goPost(view.videos)}>选中 {view.videos.length} 条送后期</Button>
       </div></div>
       <BatchMediaActions ids={view.videos} clear={()=>change({videos:[]})} trash={view.filter==="trash"}/>
-      <MediaGrid items={filteredVideos.slice(0, view.limit)} picked={view.videos} setPicked={(videos: string[]) => change({videos})} sourceLinks onDetails={setDetail} onQc={setQcId} />
+      <MediaGrid raw={raw} items={filteredVideos.slice(0, view.limit)} picked={view.videos} setPicked={(videos: string[]) => change({videos})} sourceLinks onDetails={setDetail} onQc={setQcId} />
     </>}
     {!list.length && view.tab === "groups" && <Empty title="没有符合条件的图片组" body="调整筛选条件，或在项目中完成视频拆解。" />}
     {list.length > view.limit && <Button className="overview-more" variant="outline" onClick={() => change({limit: view.limit + 24})}>加载更多 · 已显示 {view.limit} / {list.length}</Button>}
@@ -718,7 +743,7 @@ function Overview() {
     </Modal>}
     {imageDetail && <Modal title={`${imageDetail.project_name} · 第${imageDetail.group_number}组`} onClose={() => setImageDetail(null)} wide><div className="overview-pair"><GlobalShot item={imageDetail} side="a" /><GlobalShot item={imageDetail} side="b" /></div><div className="row wrap"><Button disabled={imageDetail.trashed} onClick={() => startVideo(imageDetail.project_id, [imageDetail.group_id])}>仅生成本组</Button><Button variant="outline" onClick={() => goSource(imageDetail)}>回到来源图片组</Button></div></Modal>}
     {qcId && <Modal wide title="逐句质检 / 救片与高清" description="复核当前视频的台词、声音、口型和拼接点。" onClose={() => setQcId("")}>
-      <SceneQcPanel key={qcId} targetId={qcId} items={lib.items} refresh={refresh} openVersion={setQcId} goPost={goPost}/>
+      <SceneQcPanel key={qcId} targetId={qcId} items={lib.items} refresh={refresh} openVersion={setQcId} addToPost={addToPost}/>
     </Modal>}
     {detail && <Modal title={detail.model===wanModel ? detail.project_name : `${detail.project_name} · ${detail.label || `第${detail.group_number}组`}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
       <p>{detail.model} · {detail.duration} 秒 · {detail.resolution}{detail.model!==wanModel && ` · Context-IR ${detail.context_ir === true ? "开启" : detail.context_ir === false ? "关闭" : "未记录"}`}</p>
@@ -1778,7 +1803,7 @@ function Generate() {
   );
 }
 
-function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, sourceLinks = false }: any) {
+function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, raw = false, sourceLinks = false }: any) {
   const { play, act, goSource, lib } = useApp();
   if (!items.length)
     return (
@@ -1818,7 +1843,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
                   <input
                     type="checkbox"
                     disabled={
-                      v.kind === "post" ? !v.available : !postEligible(v)
+                      raw ? !v.available && !v.trashed : v.kind === "post" ? !v.available : !postEligible(v)
                     }
                     checked={picked.includes(v.id)}
                     onChange={(e) =>
@@ -1839,6 +1864,8 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             </p>
             {final && v.path && <small className="block break-all" title={v.path}>{v.path.split(/[\\/]/).pop()}</small>}
             {final && v.publication && <PublicationDestination publication={v.publication} />}
+            {raw && <div className="row wrap"><Badge variant="secondary">{v.qc_status==="approved"?"质检已通过":v.qc_status==="needs_work"?"质检需处理":"待质检"}</Badge>
+              <Badge variant="outline">{triageNames[v.ai_triage] || "待 AI 预审"}</Badge></div>}
             <small>
               {v.kind === "post"
                 ? v.profile

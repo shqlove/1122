@@ -44,7 +44,7 @@ export function SceneQcPanel({
   items,
   refresh,
   openVersion,
-  goPost,
+  addToPost,
 }: any) {
   const [state, setState] = useState<any>(null),
     [record, setRecord] = useState<any>(null);
@@ -66,6 +66,9 @@ export function SceneQcPanel({
     [point, setPoint] = useState(0);
   const player = useRef<HTMLVideoElement>(null);
   const running = useRef(false);
+  const [checked, setChecked] = useState<string[]>([]);
+  const [batchRef, setBatchRef] = useState("auto");
+  const [batchQuote, setBatchQuote] = useState<any>(null);
   useEffect(() => {
     let live = true;
     Promise.all([api("qc_state", targetId), api("workbench_media", targetId)])
@@ -115,6 +118,33 @@ export function SceneQcPanel({
       ),
     });
   const repairs = record.lines.filter((r: any) => r.status === "repair_audio");
+  const sheet = state.sheets.find((s:any) => s.id === record.scene_sheet_id);
+  const speakers = record.scene_sheet_id === state.record.scene_sheet_id ? state.speakers : null;
+  const roleName = (side:string) => speakers?.[side] || sheet?.[side+"_name"];
+  const selected = repairs.filter((r:any)=>checked.includes(r.id));
+  const batchItems = selected.map((r:any)=>{
+    let slot = batchRef;
+    if (slot === "auto") {
+      if (!record.scene_sheet_id) slot = "window";
+      else if (r.expected_speaker === roleName("b") || r.expected_speaker === "B") slot = "b_audio";
+      else if (r.expected_speaker === roleName("a") || r.expected_speaker === "A") slot = "a_audio";
+      else slot = "";
+    }
+    return {start:r.start,end:r.end,text:r.expected_text,model,speed:Number(speed),emotion,
+      ref_source:slot==="window"?{kind:"window",ref_start:Number(refStart),ref_end:Number(refEnd)}:{kind:"sheet",slot}};
+  });
+  const batchSignature = JSON.stringify([targetId,record.revision,batchItems]);
+  const validBatch = !dirty && batchQuote?.signature === batchSignature;
+  async function applyBatch(q:any) {
+    try {
+      await showNew(await api("repair_audio_batch_apply", q.batch_quote_id, q.total_credits));
+      setBatchQuote(null);
+      setChecked([]);
+    } finally {
+      const latest = await api("qc_state", targetId);
+      setState(latest);
+    }
+  }
   const line = repairs.find((r: any) => r.id === lineId) || repairs[0];
   const versions = items.filter(
     (v: any) =>
@@ -262,6 +292,12 @@ export function SceneQcPanel({
       </section>
       <section>
         <h3>逐句复核台账</h3>
+        {record.ai_triage && <p className="notice">AI 预审 · {record.ai_triage.reason}
+          {record.ai_triage.character_accuracy != null && ` · 字符准确率 ${(record.ai_triage.character_accuracy*100).toFixed(1)}%`}
+          {record.ai_triage.review_seconds?.length > 0 && ` · 重点复核 ${record.ai_triage.review_seconds.join("、")} 秒`}
+          {!record.ai_triage.visual_checked && " · 仅转写与媒体检查"}</p>}
+        {state.triage_contact_url && <details><summary>查看预审关键帧与接头联系表</summary>
+          <img src={state.triage_contact_url} alt="标有原片秒数的预审联系表"/></details>}
         <div className="row wrap">
           <label className="field">
             关联制作单
@@ -428,6 +464,32 @@ export function SceneQcPanel({
       </section>
       <section>
         <h3>局部修音与交付</h3>
+        {repairs.length > 0 && <div className="qc-line" aria-label="多句批量修音">
+          <h4>批量修音</h4>
+          <div className="row wrap">
+            <Button variant="outline" onClick={()=>setChecked(repairs.map((r:any)=>r.id))}>全选需修音句</Button>
+            {[...new Set<string>(repairs.map((r:any)=>r.expected_speaker).filter(Boolean))].map(s=>
+              <Button key={s} variant="ghost" onClick={()=>setChecked(repairs.filter((r:any)=>r.expected_speaker===s).map((r:any)=>r.id))}>全选{s} {repairs.filter((r:any)=>r.expected_speaker===s).length} 句</Button>)}
+          </div>
+          {repairs.map((r:any)=><label key={r.id} className="check-label">
+            <input type="checkbox" checked={checked.includes(r.id)} onChange={e=>setChecked(e.target.checked?[...checked,r.id]:checked.filter(id=>id!==r.id))}/>
+            {r.start}–{r.end} 秒 · {r.expected_speaker} · {r.expected_text}</label>)}
+          <Choice label="本批参考音" value={batchRef} change={setBatchRef} values={{
+            auto:record.scene_sheet_id?"按说话人匹配 A/B 音色":"沿用下方干净参考窗",window:"统一干净参考窗",
+            ...(record.scene_sheet_id?{a_audio:"统一制作单 A 音色",b_audio:"统一制作单 B 音色"}:{})}}/>
+          {batchRef==="window" && refKind!=="window" && <div className="row">
+            <label>本批参考开始（秒）<Input type="number" value={refStart} onChange={e=>setRefStart(e.target.value)}/></label>
+            <label>本批参考结束（秒）<Input type="number" value={refEnd} onChange={e=>setRefEnd(e.target.value)}/></label></div>}
+          <small>本批使用下方的模型、语速和情绪设置。{batchItems.some((i:any)=>i.ref_source.slot==="") && "有说话人未匹配，请选择统一参考音。"}</small>
+          <Button variant="outline" disabled={dirty || target.has_audio === false || !selected.length || selected.length>20 || batchItems.some((i:any)=>i.ref_source.slot==="")} onClick={()=>run("查询本批报价",async()=>{
+            setBatchQuote({...await api("repair_audio_batch_quote",targetId,batchItems), signature:batchSignature});
+          })}>查询本批修音总报价</Button>
+          {validBatch && <div>{batchQuote.items.map((i:any)=><p key={i.start}>{i.start}–{i.end} 秒 · {i.text} · {i.credits} 积分</p>)}
+            <strong>共 {batchQuote.items.length} 句，合计 {batchQuote.total_credits} 积分</strong>
+            <Button onClick={()=>run("正在生成并合成本批修音",()=>applyBatch(batchQuote))}>确认 {batchQuote.total_credits} 积分并一键链式修音</Button></div>}
+        </div>}
+        {state.pending_batches?.map((q:any)=><Button key={q.batch_quote_id} disabled={dirty} onClick={()=>run("继续本批修音",()=>applyBatch(q))}>
+          继续已确认的批量修音 · 已完成 {q.done}/{q.total} 句 · 本批 {q.total_credits} 积分</Button>)}
         {line ? (
           <div className="qc-line">
             <label className="field">
@@ -600,12 +662,8 @@ export function SceneQcPanel({
               >
                 ② 回填高清版
               </Button>
-              <Button
-                disabled={!high && target.kind !== "upscale"}
-                onClick={() => goPost([high?.id || targetId])}
-              >
-                ③ 送后期加字幕与 BGM
-              </Button>
+              <Button disabled={target.has_audio === false} onClick={() => {addToPost(high?.id || targetId,false);setMessage("已加入后期清单");}}>加入后期清单（累加不覆盖）</Button>
+              <Button disabled={target.has_audio === false} onClick={() => addToPost(high?.id || targetId,true)}>立即前往后期</Button>
             </div>
           </>
         )}

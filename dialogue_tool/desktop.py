@@ -103,10 +103,35 @@ class DesktopAPI(WorkbenchMixin):
         if target_id not in by_id:
             raise ValueError('素材记录已变化，请刷新')
         target = qc.target(by_id[target_id])
+        seams = self._qc_seams(target, by_id)
+        sheets = self._scene_store().sheets() if (qc.root / 'scene-sheets').is_dir() else []
+        record = qc.record(target)
+        contact_url = None
+        contact = Path((record.get('ai_triage') or {}).get('contact_sheet') or '.').resolve()
+        if contact.name == 'contact.jpg' and contact.is_relative_to((qc.folder / 'triage-runs').resolve()) and contact.is_file():
+            from .media_server import MediaServer
+            with self.lock:
+                if not hasattr(self, '_media_server'):
+                    self._media_server = MediaServer()
+                contact_url = self._media_server.register(contact)
+        speakers = {}
+        if record.get('scene_sheet_id'):
+            try:
+                sheet = self._scene_store().at_revision(record['scene_sheet_id'], target.get('sheet_revision'))
+                speakers = {side: sheet.get(side + '_name') for side in ('a', 'b')}
+            except (FileNotFoundError, ValueError):
+                # Older projects can lack the original revision. Keep manual QC accessible.
+                pass
+        return {'target': target, 'record': record, 'seams': seams, 'pending_repairs': self._repair().pending(target),
+                'pending_batches': self._repair().pending_batches(target), 'speakers': speakers, 'triage_contact_url': contact_url,
+                'sheets': [{k: s.get(k) for k in ('id','name','a_name','b_name')} for s in sheets],
+                'providers': [p.status(self._service.config) for p in PROVIDERS.values()]}
+
+    def _qc_seams(self, target, by_id):
         ancestor = target
         while ancestor.get('parent_id') in by_id:
             ancestor = by_id[ancestor['parent_id']]
-        parts = sorted((i for i in items if i.get('assembly_id') == ancestor['id']),
+        parts = sorted((i for i in by_id.values() if i.get('assembly_id') == ancestor['id']),
                        key=lambda i: (i.get('segment') or {}).get('index', 0))
         seams, offset = [], 0
         for part in parts[:-1]:
@@ -115,10 +140,21 @@ class DesktopAPI(WorkbenchMixin):
             offset += float(probe(Path(part['path']), self._service.config['ffprobe'])['format']['duration'])
             if offset < target['duration']:
                 seams.append(offset)
-        sheets = self._scene_store().sheets() if (qc.root / 'scene-sheets').is_dir() else []
-        return {'target': target, 'record': qc.record(target), 'seams': seams, 'pending_repairs': self._repair().pending(target),
-                'sheets': [{'id': s['id'], 'name': s['name']} for s in sheets],
-                'providers': [p.status(self._service.config) for p in PROVIDERS.values()]}
+        return seams
+
+    def _triage(self):
+        from .scene_triage import SceneTriage
+        return SceneTriage(self._qc(), self.workbench_library, self._qc_seams,
+                           lambda: self._agent.connection_state()['connected'])
+
+    def qc_batch_triage_preview(self, target_ids, run_asr=True, run_visual=True):
+        return self._triage().preview(target_ids, run_asr, run_visual)
+
+    def qc_batch_triage_start(self, target_ids, run_asr=True, run_visual=True, confirmed_run_id=None):
+        return self._triage().start(target_ids, run_asr, run_visual, confirmed_run_id)
+
+    def qc_batch_triage_status(self, run_id=None):
+        return self._triage().status(run_id)
 
     def qc_save(self, target_id, record):
         return self._qc().save(self._qc_target(target_id), record)
@@ -142,6 +178,13 @@ class DesktopAPI(WorkbenchMixin):
 
     def repair_audio_apply(self, quote_id, approved_ceiling):
         return self._repair().apply(quote_id, approved_ceiling)
+
+    def repair_audio_batch_quote(self, target_id, items):
+        return self._repair().batch_quote(target_id, items)
+
+    def repair_audio_batch_apply(self, batch_quote_id, approved_ceiling):
+        # pywebview dispatches this bridge method on a background thread.
+        return self._repair().batch_apply(batch_quote_id, approved_ceiling)
 
     def _choose_qc_video(self):
         import webview

@@ -512,6 +512,7 @@ export function SceneStudio({
           })}>批量套用图片</Button>
           <Button variant="outline" disabled={!batchReady} onClick={() => perform(previewBatch)}>批量预览总费用与警告</Button>
           <Button disabled={!batchReady} onClick={() => perform(enqueueBatch)}>批量送入生成队列</Button>
+          {dirty && selected.includes(form.id) && <span>当前制作单有未保存修改，请先保存后再批量入队</span>}
         </div>
         {report.length > 0 && <ul aria-label="批量操作明细">{report.map((line,i) => <li key={i}>{line}</li>)}</ul>}
       </section>
@@ -750,12 +751,13 @@ export function SceneStudio({
               onVerify={() => perform(async () => {
                 await api("scene_verify_asset", form.assets[key]);
                 setAssets(prev => prev.map(a => a.asset_id === form.assets[key] ? {...a, verified: true} : a));
-                edit({
-                  asset_reviews: {
-                    ...form.asset_reviews,
-                    [key]: { sha256: form.assets[key], verified: true },
-                  },
-                });
+                const sha = form.assets[key];
+                const reviewed = (s: Sheet) => ({...s, asset_reviews: {...s.asset_reviews,
+                  ...Object.fromEntries(Object.entries(s.assets).filter(([,v]) => v === sha)
+                    .map(([slot]) => [slot, {sha256: sha, verified: true}]))}});
+                setForm(reviewed(form));
+                if (dirty) pending = reviewed(form);
+                setSheets(prev => prev.map(reviewed));
               })}
               onPick={(id) => pick(key, id)}
               onImport={() =>

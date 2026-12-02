@@ -104,7 +104,26 @@ def request_transcription(config, audio):
     return {'text': text, 'request_id': data.get('id'), 'usage': data.get('usage', {})}
 
 
-def transcribe(config, source, cache_dir, start=0, end=None, *, alternate_caches=()):
+def cache_identity(config, sha256, start, end):
+    return {'sha256': sha256, 'start': float(start), 'end': float(end), 'model': MODEL,
+            'endpoint': credentials(config)[1], 'version': 1}
+
+
+def cache_filename(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest() + '.json'
+
+
+def cached_result(identity, folders):
+    for folder in folders:
+        path = Path(folder) / cache_filename(identity)
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf-8'))
+            if all(data.get(k) == v for k, v in identity.items()) and isinstance(data.get('text'), str):
+                return {**data, 'cached': True}
+    return None
+
+
+def transcribe(config, source, cache_dir, start=0, end=None, *, alternate_caches=(), cached_only=False, expected_sha=None):
     with _lock:
         source = Path(source).resolve(strict=True)
         if source.suffix.lower() not in ('.mp4', '.mov', '.mkv', '.webm', '.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg'):
@@ -116,19 +135,21 @@ def transcribe(config, source, cache_dir, start=0, end=None, *, alternate_caches
         start, end = float(start), duration if end is None else float(end)
         if not all(math.isfinite(v) for v in (duration,start,end)) or not 0 <= start < end <= duration + .01 or end-start > 180:
             raise ASRError('单次识别须为文件内的0–180秒片段；较长文件请指定起止秒数')
-        key, endpoint = credentials(config)
+        key, _ = credentials(config)
         digest = hashlib.sha256()
         with source.open('rb') as f:
             for part in iter(lambda: f.read(1048576), b''): digest.update(part)
-        identity = {'sha256': digest.hexdigest(), 'start': start, 'end': end, 'model': MODEL,
-                    'endpoint': endpoint, 'version': 1}
+        identity = cache_identity(config, digest.hexdigest(), start, end)
+        if expected_sha and identity['sha256'] != expected_sha:
+            raise ASRError('原片已变化，请重新确认识别范围')
         cache = Path(cache_dir)
         cache.mkdir(parents=True, exist_ok=True)
-        record = cache / (hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()+'.json')
-        for folder in (cache, *alternate_caches):
-            candidate = Path(folder) / record.name
-            if candidate.is_file():
-                return {**json.loads(candidate.read_text(encoding='utf-8')), 'cached': True}
+        record = cache / cache_filename(identity)
+        hit = cached_result(identity, (cache, *alternate_caches))
+        if hit:
+            return hit
+        if cached_only:
+            raise ASRError('转写缓存已变化，请重新确认 ASR 调用范围')
         if not key:
             raise ASRError('尚未配置阿里云百炼 Key，请运行“配置阿里云语音识别.bat”')
         with tempfile.TemporaryDirectory(prefix='dialogue-asr-') as tmp:
@@ -140,6 +161,10 @@ def transcribe(config, source, cache_dir, start=0, end=None, *, alternate_caches
                     timeout=120, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except (OSError, subprocess.SubprocessError):
                 raise ASRError('音频提取失败，尚未向阿里云提交') from None
+            if expected_sha:
+                from .projects import file_digest
+                if file_digest(source) != expected_sha:
+                    raise ASRError('提取音轨时原片已变化，请重新确认')
             result = {**identity, **request_transcription(config, wav.read_bytes()), 'cached': False,
                 'timestamp_type': 'clip_bounds_only',
                 'note': '起止秒数是截取范围，不是逐句时间戳；ASR可能误识别，不能证明音质或口型合格。'}

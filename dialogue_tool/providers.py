@@ -124,8 +124,8 @@ def cli_schema(definition):
     return result
 
 
-def request_images(codex: str, images: list[Path], output: Path, instruction: str, schema_definition: dict) -> dict:
-    if len(images) < 2:
+def request_images(codex: str, images: list[Path], output: Path, instruction: str, schema_definition: dict, *, contact_sheet=False) -> dict:
+    if len(images) < (1 if contact_sheet else 2):
         raise ValueError('至少需要两张候选图')
     output.mkdir(parents=True, exist_ok=False)
     for path in images:

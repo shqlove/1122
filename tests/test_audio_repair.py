@@ -201,6 +201,102 @@ def test_resume_uncertain_submission_with_persisted_request_id(tts, monkeypatch)
     upload.assert_called_once()
 
 
+def test_batch_quote_resume_third_line_and_mux_one_master(tts):
+    from dialogue_tool.scene_qc import line_row
+    api, parent, calls, upload, _ = tts
+    items = [dict(start=start,end=start+1,text=text,ref_source=dict(kind='window',ref_start=0,ref_end=2))
+             for start,text in [(0,'第一句'),(2,'第二句'),(4,'第三句')]]
+    ledger = api.qc_state(parent['id'])['record']
+    lines = [line_row(i['start'],i['end'],text=i['text']) for i in items]
+    lines.append(line_row(5,6,text='原声'))
+    api.qc_save(parent['id'],dict(ledger,lines=lines))
+    with pytest.raises(ValueError,match='重叠'):
+        api.repair_audio_batch_quote(parent['id'],[items[0],items[0]])
+    q = api.repair_audio_batch_quote(parent['id'],items)
+    key = q['batch_quote_id']
+    assert q['total_credits'] == .9 and len(calls) == 1 and calls[0][:2] == ('GET','pricing')
+    assert all(r['model']=='indextts2' and r['speed']==1.2 for r in q['items'])
+    folder = api._qc().folder/'batch-quotes'/key.split('-')[0]
+    path = folder/'quote.json'
+    approved = read_json(path)
+    tampered = read_json(path)
+    tampered['plan']['items'][0]['text'] = '篡改'
+    save_json(path,tampered)
+    with pytest.raises(ValueError,match='指纹'):
+        api.repair_audio_batch_apply(key,.9)
+    save_json(path,approved)
+    with pytest.raises(ValueError,match='精确'):
+        api.repair_audio_batch_apply(key,.91)
+    upload.assert_not_called()
+    posted, polls = [], []
+    client = speech.SpeechClient({})
+    initial = client.request.side_effect
+    def provider(method,route,*args):
+        if route == 'speech/jobs':
+            assert method == 'POST' and args[0]['speed'] == 1.2
+            posted.append(args[-1])
+            return {'task_id':str(len(posted))}
+        if route.startswith('speech/jobs/'):
+            task = route.rsplit('/',1)[-1]
+            polls.append(task)
+            if polls == ['1','2','3']:
+                raise OSError('模拟第三句断网')
+            return {'task':{'status':'succeeded','task_id':task,'output_url':'mock'}}
+        return initial(method,route,*args)
+    client.request.side_effect = provider
+    with pytest.raises(OSError,match='第三句'):
+        api.repair_audio_batch_apply(key,.9)
+    assert api.qc_state(parent['id'])['pending_batches'][0]['done'] == 2
+    assert read_json(folder/'2'/'task.json')['task_id'] == '3'
+    assert len(api.workbench_library()['items']) == 1
+    item = api.repair_audio_batch_apply(key,.9)
+    assert api.repair_audio_batch_apply(key,.9)['id'] == item['id']
+    assert len(posted) == len(set(posted)) == 3 and polls == ['1','2','3','3']
+    assert len(api.workbench_library()['items']) == 2 and api.qc_state(parent['id'])['pending_batches'] == []
+    child_lines = api.qc_state(item['id'])['record']['lines']
+    assert all('待复听' in r['reason'] for r in child_lines[:3]) and child_lines[3] == lines[3]
+    assert api.qc_state(parent['id'])['record']['lines'] == lines
+    ffmpeg = api._service.config['ffmpeg']
+    video = ['-map','0:v','-c:v','copy','-f','hash']
+    assert stream(ffmpeg,item['path'],video) == stream(ffmpeg,parent['path'],video) == stream(ffmpeg,item['preview_path'],video)
+    from dialogue_tool.media import probe
+    for field,codec in [('path','alac'),('preview_path','aac')]:
+        info = probe(Path(item[field]), api._service.config['ffprobe'])
+        assert next(s for s in info['streams'] if s['codec_type']=='audio')['codec_name'] == codec
+    pcm = ['-map','0:a','-c:a','pcm_s16le','-f','s16le']
+    old,new = [stream(ffmpeg,p,pcm) for p in (parent['path'],item['path'])]
+    assert len(old) == len(new)
+    for second in range(6):
+        section = slice(second*96000,(second+1)*96000)
+        assert (old[section] == new[section]) == bool(second%2)
+
+
+def test_batch_uncertain_submission_never_creates_a_second_job(tts):
+    api, target, _, upload, _ = tts
+    item = dict(start=2, end=3, text='快坐下', ref_source=dict(kind='window', ref_start=0, ref_end=2))
+    quote = api.repair_audio_batch_quote(target['id'], [item])
+    key, total = quote['batch_quote_id'], quote['total_credits']
+    client = speech.SpeechClient({})
+    original = client.request.side_effect
+    sent = []
+
+    def lost_receipt(method, route, *args):
+        if route == 'speech/jobs':
+            sent.append(args[-1])
+            raise OSError('模拟提交回执丢失')
+        return original(method, route, *args)
+
+    client.request.side_effect = lost_receipt
+    with pytest.raises(OSError, match='提交回执'):
+        api.repair_audio_batch_apply(key, total)
+    request_id, = sent
+    with pytest.raises(ValueError, match=request_id):
+        api.repair_audio_batch_apply(key, total)
+    assert sent == [request_id]
+    upload.assert_called_once()
+    assert api.qc_state(target['id'])['pending_batches'][0]['batch_quote_id'] == key
+
+
 def test_price_increase_and_invalid_windows_never_submit(tts):
     api, target, calls, upload, pricing = tts
     for start, end in ((-1, 1), (1, 1), (2, 7), (float('nan'), 3)):

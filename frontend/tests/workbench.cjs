@@ -109,6 +109,15 @@ const assert = require("node:assert/strict");
               if (name === "qc_transcribe") return window.__qcRecord = {...window.__qcRecord, asr:{text:"听我说"},
                 diff:[{op:"replace", expected:"他", actual:"我"}]};
               if (name === "qc_extract_frames") return args[1].map(seconds => ({seconds,url:"about:blank"}));
+              if (name === "qc_batch_triage_status") return window.__triageState || null;
+              if (name === "qc_batch_triage_preview") return {run_id:'review-only',run_asr:args[1],run_visual:args[2],
+                total:args[0].length,uncached_count:1,call_count:1,items:args[0].map(id=>({id}))};
+              if (name === "qc_batch_triage_start") return window.__triageState={run_id:args[3],done:1,total:1,status:'complete',results:[]};
+              if (name === "repair_audio_batch_quote") return {batch_quote_id:'batch-qc',total_credits:.6,items:args[1].map(s=>({...s,credits:.3}))};
+              if (name === "repair_audio_batch_apply") {
+                const item={...items.find(i=>i.id==='qc-external'),id:'batch-repair',kind:'repair',parent_id:'qc-external',label:'合并修音'};
+                items.push(item); return item;
+              }
               if (name === "repair_audio_quote") return {quote_id:"qc-quote",credits:0.3};
               if (name === "repair_audio_apply" || name === "qc_import_upscaled") {
                 const repair = name === "repair_audio_apply";
@@ -122,6 +131,7 @@ const assert = require("node:assert/strict");
               if(name === "scene_import_batch_file") {
                 const rows = ['甲','乙'].map((n,i)=>({...window.__sceneSheets[0],id:'batch-'+i,revision:1,
                   batch_name:'换装茶楼',name:'茶楼'+n,channel:i?'wan':'compshare'}));
+                rows[0].asset_reviews={};
                 window.__sceneSheets.push(...rows);
                 return {count:2,items:rows.map(s=>({id:s.id,name:s.name,missing_slots:['scene_image'],warnings:[]}))};
               }
@@ -327,6 +337,7 @@ const assert = require("node:assert/strict");
                     ...(window.__imported ? Array.from({length: 20}, (_, i) => ({id: `old${i}`, name: `历史项目${i}`, groups: 1, generated: 0})) : []),
                   ],
                   runs: window.__postRuns || [],
+                  scene_projects:window.__rawProjects || [],
                   post_available: true,
                 };
               if (name === "agent_state")
@@ -1257,6 +1268,16 @@ const assert = require("node:assert/strict");
   assert.equal(await list.locator('input:checked').count(),2);
   assert.equal(await list.getByLabel('按批次筛选').inputValue(),'换装茶楼');
   await list.getByText('茶楼甲 · 待补绑 统一场景图').waitFor();
+  const verify=page.locator('.scene-reference').first();
+  await verify.getByRole('button',{name:'核对通过'}).click();
+  await verify.getByText('已锁定').waitFor();
+  assert.ok(await list.getByRole('button',{name:'批量送入生成队列'}).isEnabled());
+  await page.getByLabel('制作单名称').fill('暂未保存');
+  await list.getByText('当前制作单有未保存修改，请先保存后再批量入队').waitFor();
+  assert.ok(await list.getByRole('button',{name:'批量送入生成队列'}).isDisabled());
+  page.once('dialog',d=>d.accept());
+  await page.getByRole('button',{name:'重新载入',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('[aria-label="选择场景制作单"]')?.value==='batch-0');
   await page.getByRole('button',{name:'复制当前单'}).click();
   await page.waitForFunction(()=>document.querySelector('[aria-label="选择场景制作单"]').value==='copy');
   page.once('dialog',d=>d.accept());
@@ -1359,6 +1380,35 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:'刷新总览'}).click();
   console.log('PASS: 2K batch selection excludes low resolution and completed versions, searches scene files, clears submitted IDs');
   const qcStart = await page.evaluate(() => window.__calls.length);
+  await page.evaluate(()=>{
+    const base={project_id:'scene-review',project_name:'预审茶楼',available:true,status:'downloaded',model:'wan3.0-video',width:1920,height:1438};
+    window.__rawProjects=[{id:base.project_id,name:base.project_name,batch_name:'预审批次'}];
+    window.__postRows=[{...base,id:'old-raw',kind:'generation',has_children:true},
+      {...base,id:'latest-raw',kind:'upscale',parent_id:'old-raw',qc_status:'approved',ai_triage:'ai_suggest_repair'}];
+  });
+  await page.getByRole('button',{name:'刷新总览'}).click();
+  const rawProject=page.getByLabel('素材项目筛选');
+  await rawProject.selectOption('batch:预审批次');
+  const leafToggle=page.getByLabel('仅显示每条最新终版（隐藏已替代父版本）');
+  assert.ok(await leafToggle.isChecked());
+  assert.equal(await page.locator('.media-card').count(),1);
+  await leafToggle.uncheck();
+  assert.equal(await page.locator('.media-card').count(),2);
+  await rawProject.selectOption('scene-review');
+  await page.getByLabel('素材状态筛选').selectOption('ai_suggest_repair');
+  await page.locator('.media-card').getByText('质检已通过',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'全选当前筛选结果',exact:true}).click();
+  await page.getByRole('button',{name:'对所选 1 条运行批量 AI 预审'}).click();
+  await page.getByRole('dialog').getByText(/将对其中 1 条未缓存原片调用阿里云 ASR/).waitFor();
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='qc_batch_triage_start').length),0);
+  await page.getByRole('button',{name:'取消',exact:true}).click();
+  await page.getByRole('button',{name:'对所选 1 条运行批量 AI 预审'}).click();
+  await page.getByRole('button',{name:'确认并开始预审'}).click();
+  await page.getByText(/预审完成 · 1\/1/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='qc_batch_triage_start').at(-1)),
+    ['qc_batch_triage_start',['latest-raw'],true,true,'review-only']);
+  await rawProject.selectOption('all');
+  await page.getByLabel('素材状态筛选').selectOption('all');
   await page.getByRole('button', {name:'导入外部原片做质检'}).click();
   const qc = page.getByRole('dialog');
   await qc.getByRole('heading', {name:'逐句复核台账'}).waitFor();
@@ -1369,11 +1419,26 @@ const assert = require("node:assert/strict");
   await qc.getByLabel('逐句结论').selectOption('repair_audio');
   assert.equal(await qc.getByLabel('克隆参考音').inputValue(),'window');
   await qc.getByLabel('关联制作单').selectOption('test-scene');
+  await qc.getByLabel('应说人',{exact:true}).fill('甲');
   assert.equal(await qc.getByLabel('克隆参考音').inputValue(),'a_audio');
   assert.equal(await qc.getByLabel('修音模型').inputValue(),'indextts2');
   assert.equal(await qc.getByLabel('原生语速').inputValue(),'1.2');
   await qc.getByLabel('整体质检').selectOption('approved');
   await qc.getByRole('button', {name:'保存质检台账'}).click();
+  await qc.getByRole('button', {name:'新增一句'}).click();
+  await qc.getByLabel('选定台词',{exact:true}).nth(1).fill('好好听');
+  await qc.getByLabel('应说人',{exact:true}).nth(1).fill('乙');
+  await qc.getByLabel('逐句结论').nth(1).selectOption('repair_audio');
+  await qc.getByRole('button', {name:'保存质检台账'}).click();
+  await qc.getByRole('button', {name:'全选需修音句'}).click();
+  await qc.getByRole('button', {name:'查询本批修音总报价'}).click();
+  await qc.getByText('共 2 句，合计 0.6 积分').waitFor();
+  const bill=await page.evaluate(()=>window.__calls.find(c=>c[0]==='repair_audio_batch_quote'));
+  assert.deepEqual(bill[2].map(i=>[i.ref_source.slot,i.model,i.speed,i.emotion]),[['a_audio','indextts2',1.2,''],['b_audio','indextts2',1.2,'']]);
+  assert.ok(!(await page.evaluate(()=>window.__calls.some(c=>c[0]==='repair_audio_batch_apply'))));
+  await qc.getByRole('button',{name:'确认 0.6 积分并一键链式修音'}).click();
+  await qc.getByText('合并修音 · 与上方父版本对比').waitFor();
+  await qc.getByRole('button',{name:'加入后期清单（累加不覆盖）'}).click();
   await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
   await qc.getByText('本句报价 0.3 积分').waitFor();
   const beforeApproval = await page.evaluate(n => window.__calls.slice(n).map(c => c[0]), qcStart);
@@ -1399,7 +1464,10 @@ const assert = require("node:assert/strict");
   assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_reveal').at(-1)), ['workbench_reveal','qc-repair',true]);
   await qc.getByRole('button', {name:'② 回填高清版'}).click();
   await qc.getByText('外部原片 · 超清 · 与上方父版本对比').waitFor();
-  await qc.getByRole('button', {name:'③ 送后期加字幕与 BGM'}).click();
+  await qc.getByRole('button', {name:'加入后期清单（累加不覆盖）'}).click();
+  await qc.getByText('已加入后期清单',{exact:true}).waitFor();
+  await qc.getByRole('button', {name:'立即前往后期'}).click();
+  assert.equal(await page.locator('.post-table input:checked').count(),2);
   const qcCalls = await page.evaluate(n => window.__calls.slice(n), qcStart);
   assert.deepEqual(qcCalls.filter(c => c[0] === 'repair_audio_apply'), [['repair_audio_apply','qc-quote',0.3]]);
   assert.equal(qcCalls.filter(c => c[0] === 'qc_transcribe').length, 1);

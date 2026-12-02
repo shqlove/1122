@@ -352,12 +352,12 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         assembly_sources = {i['sha256']: i for i in items if i['kind'] == 'assembly' and i.get('sha256')}
         source_ids = {item['id']: item for item in items}
         qc = SceneQC(self._service.projects.root, self._service.config)
+        has_ledgers = any(qc.folder.glob('*.json'))
         for item in items:
-            item['qc_status'] = 'pending'
-            if item.get('sha256'):
-                ledger = qc._record_path(item)
-                if ledger.is_file():
-                    item['qc_status'] = read_json(ledger).get('status', 'pending')
+            record = qc.library_record(item, has_ledgers)
+            item['qc_status'] = record.get('status', 'pending')
+            item['qc_scene_sheet_id'] = record.get('scene_sheet_id') or item.get('scene_sheet_id')
+            item['ai_triage'] = (record.get('ai_triage') or {}).get('triage_level')
             if item['kind'] in BRIDGE_KINDS and item.get('sha256'):
                 assembly_sources.setdefault(item['sha256'], item)
         from .publication_history import PublicationHistory
@@ -415,7 +415,28 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         for item in items:
             item['trashed'] = 'media:' + item['id'] in trash
         items.sort(key=lambda i: i.get('created_at') or 0, reverse=True)
-        return {'items': items, 'projects': projects, 'groups': all_groups, 'runs': sorted(runs, key=lambda r: r.get('started_at', 0), reverse=True),
+        # Follow immutable parent IDs, including through recycled intermediate versions.
+        roots, superseded = {}, set()
+        for item in items:
+            parent = item
+            while parent.get('parent_id') in source_ids:
+                parent = source_ids[parent['parent_id']]
+                if item.get('available') and not item['trashed']:
+                    superseded.add(parent['id'])
+            roots[item['id']] = parent['id']
+        latest = set()
+        for item in items:
+            root = roots[item['id']]
+            item['has_children'] = item['id'] in superseded
+            item['is_latest_version'] = not item['has_children'] and root not in latest
+            if item['is_latest_version'] and item.get('available') and not item['trashed']:
+                latest.add(root)
+        from .scene_sheet import SceneSheets
+        scene_projects = []
+        if (qc.root / 'scene-sheets').is_dir():
+            scene_projects = [{'id': 'scene-' + s['id'], 'name': s['name'], 'batch_name': s.get('batch_name', '')}
+                              for s in SceneSheets(qc.root).sheets()]
+        return {'items': items, 'projects': projects, 'scene_projects': scene_projects, 'groups': all_groups, 'runs': sorted(runs, key=lambda r: r.get('started_at', 0), reverse=True),
                 'post_available': (self._post_root() / 'postprocess.py').is_file()}
 
     def workbench_tasks(self):
