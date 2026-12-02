@@ -7,7 +7,7 @@ import pytest
 from dialogue_tool import aliyun_asr
 from dialogue_tool.projects import file_digest
 from dialogue_tool.scene_qc import line_row
-from dialogue_tool.workbench import read_json
+from dialogue_tool.workbench import read_json, save_json
 
 
 def test_three_voice_swaps_persist_and_asr_is_explicit(qc_media, monkeypatch):
@@ -200,3 +200,42 @@ def test_wink_reveal_generates_and_reuses_aac(qc_media, monkeypatch):
     assert len(opened) == 3
     if opened[0][0] != 'xdg-open':
         assert [Path(cmd[-1]) for cmd in opened] == [preview, preview, path]
+
+def test_archive_preserves_revisions_media_and_qc(qc_media, monkeypatch):
+    api, _, make = qc_media
+    store = api._scene_store()
+    first = api.scene_save({'name': '茶楼', 'revision': 0, 'shots': [], 'timing': {'legacy_note': '保留'}})
+    key = first['id']
+    current = api.scene_save(dict(first, name='茶楼第二版'))
+    path = make('generated')
+    raw = dict(id='scene-job', kind='generation', project_id='scene-' + key, group_id='scene',
+               project_name=current['name'], status='downloaded', available=True, path=str(path),
+               sha256=file_digest(path), scene_sheet_id=key, sheet_revision=2, duration=6)
+    monkeypatch.setattr('dialogue_tool.video_queue.VideoQueue.library_items', lambda self: [raw.copy()])
+    record = api.qc_state(raw['id'])['record']
+    record = api.qc_save(raw['id'], dict(record, status='approved'))
+    parent = api.qc_state(raw['id'])['target']
+    repair = api._qc().derivative(parent, make('repair'), 'repair', 'r1', '修音')
+    upscale = api.register_upscaled_video(repair['id'], str(make('upscale', size='192x128')))
+    output = make('final')
+    save_json(api._post_root() / 'batches/final/manifest.json', {
+        'id': 'final', 'batch': '茶楼', 'jobs': [{'id': 'one', 'source': upscale['path'],
+        'workbench': {'item_id': upscale['id']}, 'output': str(output), 'status': 'complete'}]})
+    sheet_file = store._path(key)
+    for archived in (True, False):
+        assert api.scene_archive(key, archived)['archived'] is archived
+        assert sheet_file.is_file() and not (store.folder / 'trash').exists()
+        assert store.at_revision(key, 1)['name'] == '茶楼'
+        assert store.at_revision(key, 2)['name'] == current['name']
+        assert store.at_revision(key, 2)['timing'] == first['timing']
+        lib = api.workbench_library()
+        assert lib['scene_projects'] == [{'id': 'scene-' + key, 'name': current['name'],
+                                          'batch_name': '', 'archived': archived}]
+        for item_id in [raw['id'], repair['id'], upscale['id'], 'post:final:one']:
+            row = next(i for i in lib['items'] if i['id'] == item_id)
+            assert row['available'] and row['qc_scene_sheet_id'] == key
+            with urlopen(api.workbench_media(item_id)['url']) as stream:
+                assert b'ftyp' in stream.read(32)
+        assert api.qc_state(raw['id'])['record'] == record
+    api.scene_archive(key)
+    assert api.scene_save(current)['archived']  # A stale editor cannot silently restore a sheet.

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Plus, Save, Trash2, Upload } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "./lib/api";
 import { requestId } from "./VideoStudio";
+
+import { SceneCards, slots, useScenePreview, type Timing } from "./SceneCards";
 
 type Shot = {
   speaker: string;
@@ -21,7 +23,8 @@ type Shot = {
   visual?: string;
   segment_break_after?: boolean;
 };
-type Sheet = {
+export type Sheet = {
+  archived?: boolean;
   id: string;
   revision: number;
   batch_name?: string;
@@ -46,7 +49,7 @@ type Sheet = {
   shots: Shot[];
   assets: Record<string, string>;
 };
-type Asset = {
+export type Asset = {
   asset_id: string;
   name: string;
   kind: string;
@@ -57,13 +60,6 @@ type Asset = {
   trailing_silence?: number;
   warnings?: string[];
 };
-const slots = [
-  ["a_image", "主角三视图", "image"],
-  ["b_image", "配角三视图", "image"],
-  ["scene_image", "统一场景图", "image"],
-  ["a_audio", "主角音色", "audio"],
-  ["b_audio", "配角音色", "audio"],
-] as const;
 const blankShot = (): Shot => ({
   speaker: "A",
   focus: "A",
@@ -119,24 +115,7 @@ function Reference({
   locked: boolean;
   disabled: boolean;
 }) {
-  const [url, setUrl] = useState("");
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    setUrl("");
-    setError("");
-    if (value)
-      api("scene_preview", value)
-        .then((v) => {
-          if (active) setUrl(v);
-        })
-        .catch((e) => {
-          if (active) setError(String(e.message || e));
-        });
-    return () => {
-      active = false;
-    };
-  }, [value]);
+  const {url, error} = useScenePreview(value);
   const asset = assets.find((a) => a.asset_id === value);
   return (
     <div className="scene-reference">
@@ -211,7 +190,12 @@ export function SceneStudio({
   onEnqueued: (id: string) => void;
 }) {
   const [form, setForm] = useState<Sheet>(() => pending || blank());
+  const [editing, setEditing] = useState(false);
+  const [query, setQuery] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
+  const editor = useRef<HTMLDivElement>(null);
   const [sheets, setSheets] = useState<Sheet[]>([]);
+  const [timings, setTimings] = useState<Record<string, Timing>>({});
   const [assets, setAssets] = useState<Asset[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -244,7 +228,7 @@ export function SceneStudio({
   } | null>(null);
   const [prompts, setPrompts] = useState<Record<string, string>>({});
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !editing) return;
     let active = true;
     const timer = setTimeout(
       () =>
@@ -262,7 +246,7 @@ export function SceneStudio({
       clearTimeout(timer);
     };
   }, [
-    loaded,
+    loaded, editing,
     form.a_name,
     form.b_name,
     form.a_look,
@@ -280,6 +264,7 @@ export function SceneStudio({
       .then((s) => {
         if (!active) return;
         setSheets(s.sheets);
+        setTimings(s.timings || {});
         setAssets(s.assets);
         setForm(
           pending ||
@@ -297,7 +282,7 @@ export function SceneStudio({
     };
   }, [ready, retry]);
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !editing) return;
     let active = true;
     setPlan([]);
     setPlanError("");
@@ -316,7 +301,7 @@ export function SceneStudio({
       active = false;
       clearTimeout(timer);
     };
-  }, [loaded, form.shots, form.limit, form.channel]);
+  }, [loaded, editing, form.shots, form.limit, form.channel]);
   function edit(changes: Partial<Sheet>) {
     const next = { ...form, ...changes };
     pending = next;
@@ -327,7 +312,7 @@ export function SceneStudio({
     setMessage("");
   }
   function select(next: Sheet) {
-    if (dirty && !window.confirm("放弃本制作单尚未保存的修改？")) return;
+    if (dirty && !window.confirm("放弃本制作单尚未保存的修改？")) return false;
     pending = null;
     lastId = next.id;
     setDirty(false);
@@ -353,6 +338,9 @@ export function SceneStudio({
     setDirty(false);
     pending = null;
     lastId = saved.id;
+    const parts = await api("scene_plan", saved).catch(() => null);
+    const timing = parts && {seconds: parts.reduce((sum: number, p: {seconds: number}) => sum + p.seconds, 0), segments: parts.length};
+    setTimings(prev => ({...prev, [saved.id]: timing}));
     return saved;
   }
   function changeShot(index: number, changes: Partial<Shot>) {
@@ -390,12 +378,53 @@ export function SceneStudio({
     else delete bindings[key];
     edit({ assets: bindings, asset_reviews: reviews });
   }
-  const visible = sheets.filter(s => !batchName || s.batch_name === batchName);
-  const chosen = sheets.filter(s => selected.includes(s.id));
+  const scoped = sheets.filter(s => showArchived || !s.archived);
+  const search = query.trim().toLowerCase();
+  const visible = scoped.filter(s => (!batchName || s.batch_name === batchName) &&
+    [s.name, s.batch_name, s.source_copy?.final, ...s.shots.map(shot => shot.text)]
+      .some(value => value?.toLowerCase().includes(search)));
+  function openEditor(sheet: Sheet) {
+    if (pending && pending.id === sheet.id && !editing) setForm(pending);
+    else if (select(sheet) === false) return;
+    setEditing(true);
+    requestAnimationFrame(() => {editor.current?.focus(); editor.current?.scrollIntoView({block: "start"});});
+  }
+  function closeEditor() {
+    if (dirty && !window.confirm("放弃本制作单尚未保存的修改？")) return;
+    pending = null;
+    setDirty(false);
+    setEditing(false);
+    setPreview(null);
+  }
+  async function archive(sheet: Sheet) {
+    if (!sheet.archived && !window.confirm("仅从当前制作单列表移入历史，已生成的视频、质检和成片不会消失。")) return;
+    const updated = await api("scene_archive", sheet.id, !sheet.archived);
+    setSheets(prev => prev.map(s => s.id === sheet.id ? updated : s));
+    if (form.id === sheet.id) {
+      setForm(prev => ({...prev, archived: updated.archived}));
+      if (pending) pending = {...pending, archived: updated.archived};
+      if (updated.archived && !dirty) setEditing(false);
+    }
+    setSelected(prev => prev.filter(id => id !== sheet.id));
+    setReport([]);
+  }
+  async function verify(sha: string) {
+    await api("scene_verify_asset", sha);
+    setAssets(prev => prev.map(a => a.asset_id === sha ? {...a, verified: true} : a));
+    const reviewed = (s: Sheet) => ({...s, asset_reviews: {...s.asset_reviews,
+      ...Object.fromEntries(Object.entries(s.assets).filter(([,v]) => v === sha)
+        .map(([slot]) => [slot, {sha256: sha, verified: true}]))}});
+    setForm(reviewed(form));
+    if (dirty) pending = reviewed(form);
+    setSheets(prev => prev.map(reviewed));
+    setReport([]);
+  }
+  const chosen = visible.filter(s => selected.includes(s.id));
   const batchReady = chosen.length > 0 && chosen.length <= 50 && !(dirty && selected.includes(form.id));
   async function reloadSheets() {
     const state = await api("scene_state");
     setSheets(state.sheets);
+    setTimings(state.timings || {});
     setAssets(state.assets);
     setReport([]);
     return state.sheets as Sheet[];
@@ -465,12 +494,13 @@ export function SceneStudio({
     <fieldset disabled={busy} className="scene-studio">
       <section aria-label="制作单列表">
         <div className="row between wrap"><h2>制作单列表</h2>
+          <Button variant="outline" onClick={() => openEditor(blank())}><Plus size={14}/>新建制作单</Button>
           <Button variant="outline" onClick={() => perform(async () => {
             const result = await api("scene_import_batch_file");
             if (!result) return;
             const updated = await reloadSheets();
             const first = updated.find(s => s.id === result.items[0].id);
-            if (first && !dirty) select(first);
+            setQuery("");
             setBatchName(first?.batch_name || "");
             setSelected(result.items.map((r: any) => r.id));
             setMessage(`已导入 ${result.count} 张制作单`);
@@ -482,16 +512,13 @@ export function SceneStudio({
         <div className="row wrap">
           <label>按批次筛选 <select value={batchName} onChange={e => {setBatchName(e.target.value); setSelected([]); setReport([]);}}>
             <option value="">全部批次</option>
-            {[...new Set(sheets.map(s => s.batch_name).filter(Boolean))].map(n => <option key={n}>{n}</option>)}
+            {[...new Set(scoped.map(s => s.batch_name).filter(Boolean))].map(n => <option key={n}>{n}</option>)}
           </select></label>
-          <Button variant="outline" disabled={!visible.length} onClick={() => {setSelected(visible.map(s => s.id)); setReport([]);}}>全选当前制作单</Button>
+          <Input aria-label="搜索制作单" placeholder="搜索片名、批次或台词" value={query} onChange={e => {setQuery(e.target.value); setSelected([]); setReport([]);}}/>
+          <label><input type="checkbox" checked={showArchived} onChange={e => {setShowArchived(e.target.checked); setBatchName(""); setSelected([]); setReport([]);}}/>显示已归档历史制作单</label>
+          <Button variant="outline" disabled={!visible.length} onClick={() => {setSelected(visible.map(s => s.id)); setReport([]);}}>全选当前可见</Button>
           <Button variant="ghost" disabled={!chosen.length} onClick={() => {setSelected([]); setReport([]);}}>清空勾选</Button>
           <span>已选 {chosen.length} 张（每批最多 50 张入队）</span>
-        </div>
-        <div className="selected-source-list">
-          {visible.map(s => <label key={s.id}><input type="checkbox" checked={selected.includes(s.id)}
-            onChange={e => {setSelected(e.target.checked ? [...selected, s.id] : selected.filter(id => id !== s.id)); setReport([]);}}/>
-            {s.name} · {s.channel === "wan" ? "万相 3.0" : "H3"} · v{s.revision}</label>)}
         </div>
         <div className="row wrap">
           <select aria-label="批量换图槽位" value={batchSlot} onChange={e => {setBatchSlot(e.target.value); setBatchAsset("");}}>
@@ -504,7 +531,7 @@ export function SceneStudio({
           <Button variant="outline" disabled={!chosen.length || (dirty && selected.includes(form.id))} onClick={() => perform(async () => {
             const id = batchAsset || (await api("scene_choose_asset", batchSlot))?.asset_id;
             if (!id) return;
-            await api("scene_apply_asset_batch", selected, batchSlot, id);
+            await api("scene_apply_asset_batch", chosen.map(s => s.id), batchSlot, id);
             const updated = await reloadSheets();
             if (selected.includes(form.id)) select(updated.find(s => s.id === form.id)!);
             setBatchAsset(id);
@@ -515,26 +542,14 @@ export function SceneStudio({
           {dirty && selected.includes(form.id) && <span>当前制作单有未保存修改，请先保存后再批量入队</span>}
         </div>
         {report.length > 0 && <ul aria-label="批量操作明细">{report.map((line,i) => <li key={i}>{line}</li>)}</ul>}
+        <SceneCards visible={visible} timings={timings} assets={assets} editingId={editing ? form.id : undefined} selected={selected} busy={busy}
+          toggle={id => {setSelected(prev => prev.includes(id) ? prev.filter(v => v !== id) : [...prev, id]); setReport([]);}}
+          open={openEditor} archive={s => perform(() => archive(s))} verify={id => perform(() => verify(id))}/>
       </section>
+      {message && <p role="status" className="notice">{message}</p>}
+      {editing && <div ref={editor} tabIndex={-1} role="region" aria-label="制作单编辑器" className="scene-editor">
+      <div className="row between wrap"><h2>{form.name || "新制作单"} · 分镜编辑</h2><Button variant="outline" onClick={closeEditor}>关闭编辑器</Button></div>
       <div className="row wrap">
-        <select
-          aria-label="选择场景制作单"
-          value={form.id}
-          onChange={(e) =>
-            select(sheets.find((s) => s.id === e.target.value) || blank())
-          }
-        >
-          <option value="">新制作单</option>
-          {sheets.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <Button variant="outline" onClick={() => select(blank())}>
-          <Plus />
-          新建
-        </Button>
         <Button variant="outline" disabled={!form.id} onClick={() => perform(async () => {
           if (dirty) await save();
           const copy = await api("scene_duplicate", form.id);
@@ -546,7 +561,7 @@ export function SceneStudio({
           if (window.confirm(`将「${form.name}」移入制作单回收站？`)) void perform(async () => {
             await api("scene_delete", form.id);
             const updated = await reloadSheets();
-            const next = updated[0] || blank();
+            const next = updated.find(s => !s.archived) || blank();
             pending = null; lastId = next.id;
             setForm(next); setDirty(false); setPreview(null);
             setSelected(selected.filter(id => id !== form.id));
@@ -586,12 +601,8 @@ export function SceneStudio({
         </Button>
         {dirty && <span className="muted">有未保存的修改</span>}
       </div>
-      {message && (
-        <p role="status" className="notice">
-          {message}
-        </p>
-      )}
       <section>
+        <label>完整口播文案<Textarea value={form.source_copy?.final || ""} onChange={e => edit({source_copy: {...form.source_copy, final: e.target.value}})}/></label>
         <h2>角色与场景</h2>
         <div className="scene-fields">
           <label>
@@ -624,111 +635,6 @@ export function SceneStudio({
             onChange={(e) => edit({ setting: e.target.value })}
           />
         </label>
-        <details>
-          <summary>原口播与三轮制作记录</summary>
-          <div className="scene-fields">
-            {[
-              ["original", "原爆款口播"],
-              ["final", "洗稿定稿"],
-              ["source", "来源"],
-            ].map(([key, label]) => (
-              <label key={key}>
-                {label}
-                <Textarea
-                  value={form.source_copy?.[key] || ""}
-                  onChange={(e) =>
-                    edit({
-                      source_copy: {
-                        ...form.source_copy,
-                        [key]: e.target.value,
-                      },
-                    })
-                  }
-                />
-              </label>
-            ))}
-            {roundField("dialogue", "candidates", "第一轮 · 候选对白")}
-            {roundField("dialogue", "selected", "选定版本与对白")}
-            {roundField(
-              "director",
-              "a_character",
-              "第二轮 · 主角年龄、身高、性格与语气",
-            )}
-            {roundField(
-              "director",
-              "b_character",
-              "配角年龄、身高、性格与语气",
-            )}
-            {roundField("director", "height_difference", "身高差与站位")}
-            {roundField("director", "scene_prompt", "独立场景空镜生图词")}
-            {[
-              ["dialogue", "张嘴与口型"],
-              ["camera", "人物站位与轴线"],
-              ["continuity", "动作逻辑与语速"],
-              ["timing", "两段拼接"],
-            ].map(([key, label]) =>
-              roundField("review", key, "第三轮复核 · " + label),
-            )}
-          </div>
-        </details>
-        <details>
-          <summary>准备生图提示词与声线</summary>
-          <div className="scene-fields">
-            {(["a", "b"] as const).map((role) => (
-              <div key={role}>
-                <label>
-                  {role === "a" ? "主角" : "配角"}主体正向词
-                  <Textarea
-                    value={form[`${role}_look`] || ""}
-                    onChange={(e) => edit({ [role + "_look"]: e.target.value })}
-                  />
-                </label>
-                <label>
-                  {role === "a" ? "主角" : "配角"}声线描述
-                  <Textarea
-                    value={form[`${role}_voice_desc`] || ""}
-                    onChange={(e) =>
-                      edit({ [role + "_voice_desc"]: e.target.value })
-                    }
-                  />
-                </label>
-                {wan && form.assets[`${role}_audio`] && (role === "a" || form.include_b_audio) && (
-                  <p className="muted">
-                    万相 3.0 直接提取已绑定参考音频的原声。此处声线描述仍会保存，不拼入提示词。
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-          {[
-            ["a", "主角三视图提示词"],
-            ["b", "配角三视图提示词"],
-            ["scene", "场景空镜提示词"],
-          ].map(([key, label]) => (
-            <div key={key}>
-              <label>
-                {label}
-                <Textarea
-                  id={"prompt-" + key}
-                  readOnly
-                  value={prompts[key] || ""}
-                />
-              </label>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!prompts[key]}
-                onClick={() =>
-                  perform(() =>
-                    copyPrompt(key, document.querySelector("#prompt-" + key)),
-                  )
-                }
-              >
-                复制{label}
-              </Button>
-            </div>
-          ))}
-        </details>
         <p className="muted">
           {wan
             ? (form.include_b_audio ? "主角和配角两份参考音色总时长须 ≤ 15 秒。" : "主角参考音色时长须 ≤ 15 秒。")
@@ -748,17 +654,7 @@ export function SceneStudio({
                 (assets.some(a => a.asset_id === form.assets[key] && a.verified) ||
                 (form.asset_reviews?.[key]?.sha256 === form.assets[key] && form.asset_reviews[key].verified))
               }
-              onVerify={() => perform(async () => {
-                await api("scene_verify_asset", form.assets[key]);
-                setAssets(prev => prev.map(a => a.asset_id === form.assets[key] ? {...a, verified: true} : a));
-                const sha = form.assets[key];
-                const reviewed = (s: Sheet) => ({...s, asset_reviews: {...s.asset_reviews,
-                  ...Object.fromEntries(Object.entries(s.assets).filter(([,v]) => v === sha)
-                    .map(([slot]) => [slot, {sha256: sha, verified: true}]))}});
-                setForm(reviewed(form));
-                if (dirty) pending = reviewed(form);
-                setSheets(prev => prev.map(reviewed));
-              })}
+              onVerify={() => perform(() => verify(form.assets[key]))}
               onPick={(id) => pick(key, id)}
               onImport={() =>
                 perform(async () => {
@@ -943,6 +839,113 @@ export function SceneStudio({
           按每秒约 5
           字估时，可按半秒指定镜头时长。导演切点优先，未指定时按时长上限分段。
         </p>
+      </section>
+      <details className="scene-advanced" key={form.id}><summary>高级选项与单条工具</summary>
+        <details>
+          <summary>原口播与三轮制作记录</summary>
+          <div className="scene-fields">
+            {[
+              ["original", "原爆款口播"],
+              ["source", "来源"],
+            ].map(([key, label]) => (
+              <label key={key}>
+                {label}
+                <Textarea
+                  value={form.source_copy?.[key] || ""}
+                  onChange={(e) =>
+                    edit({
+                      source_copy: {
+                        ...form.source_copy,
+                        [key]: e.target.value,
+                      },
+                    })
+                  }
+                />
+              </label>
+            ))}
+            {roundField("dialogue", "candidates", "第一轮 · 候选对白")}
+            {roundField("dialogue", "selected", "选定版本与对白")}
+            {roundField(
+              "director",
+              "a_character",
+              "第二轮 · 主角年龄、身高、性格与语气",
+            )}
+            {roundField(
+              "director",
+              "b_character",
+              "配角年龄、身高、性格与语气",
+            )}
+            {roundField("director", "height_difference", "身高差与站位")}
+            {roundField("director", "scene_prompt", "独立场景空镜生图词")}
+            {[
+              ["dialogue", "张嘴与口型"],
+              ["camera", "人物站位与轴线"],
+              ["continuity", "动作逻辑与语速"],
+              ["timing", "两段拼接"],
+            ].map(([key, label]) =>
+              roundField("review", key, "第三轮复核 · " + label),
+            )}
+          </div>
+        </details>
+        <details>
+          <summary>准备生图提示词与声线</summary>
+          <div className="scene-fields">
+            {(["a", "b"] as const).map((role) => (
+              <div key={role}>
+                <label>
+                  {role === "a" ? "主角" : "配角"}主体正向词
+                  <Textarea
+                    value={form[`${role}_look`] || ""}
+                    onChange={(e) => edit({ [role + "_look"]: e.target.value })}
+                  />
+                </label>
+                <label>
+                  {role === "a" ? "主角" : "配角"}声线描述
+                  <Textarea
+                    value={form[`${role}_voice_desc`] || ""}
+                    onChange={(e) =>
+                      edit({ [role + "_voice_desc"]: e.target.value })
+                    }
+                  />
+                </label>
+                {wan && form.assets[`${role}_audio`] && (role === "a" || form.include_b_audio) && (
+                  <p className="muted">
+                    万相 3.0 直接提取已绑定参考音频的原声。此处声线描述仍会保存，不拼入提示词。
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+          {[
+            ["a", "主角三视图提示词"],
+            ["b", "配角三视图提示词"],
+            ["scene", "场景空镜提示词"],
+          ].map(([key, label]) => (
+            <div key={key}>
+              <label>
+                {label}
+                <Textarea
+                  id={"prompt-" + key}
+                  readOnly
+                  value={prompts[key] || ""}
+                />
+              </label>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!prompts[key]}
+                onClick={() =>
+                  perform(() =>
+                    copyPrompt(key, document.querySelector("#prompt-" + key)),
+                  )
+                }
+              >
+                复制{label}
+              </Button>
+            </div>
+          ))}
+        </details>
+      <section>
         <Button
           disabled={
             !complete ||
@@ -1070,6 +1073,8 @@ export function SceneStudio({
           </div>
         )}
       </section>
+      </details>
+      </div>}
     </fieldset>
   );
 }

@@ -1,3 +1,4 @@
+import { mainTask, HistoryToggle } from "./HistoryScope";
 import { useEffect, useRef, useState } from 'react';
 import { Film, Search, RefreshCw } from 'lucide-react';
 import { api } from './lib/api';
@@ -8,7 +9,9 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 
 const tabs = [['all','全部'],['running','生成中'],['completed','已完成'],['attention','待处理'],['failed','失败 / 取消'],['draft','待提交']];
-let savedFilters = {search:'',project:'all',provider:'all',status:'all',batch:'all'};
+let savedHistory = false;
+const initialFilters = {search:'',project:'all',provider:'all',status:'all',batch:'all'};
+let savedFilters = initialFilters;
 const date = (value:any) => value ? new Date(typeof value==='number'?value*1000:value).toLocaleString('zh-CN',{hour12:false}) : '时间未记录';
 const errorText = (value:any) => typeof value==='string'?value:value?.message || (value?JSON.stringify(value):'');
 
@@ -76,8 +79,8 @@ function TaskDetail({item,onClose}:any) {
   </DialogContent></Dialog>;
 }
 
-export function MyTasks({onGenerate,onResume,onEdit}:any) {
-  const [items,setItems]=useState<any[]>([]),[filters,setFilters]=useState(savedFilters),[limit,setLimit]=useState(20);
+export function MyTasks({history,toggleHistory,onGenerate,onResume,onEdit}:any) {
+  const [items,setItems]=useState<any[]>([]),[filters,setFilters]=useState(history === savedHistory ? savedFilters : initialFilters),[limit,setLimit]=useState(20);
   const [selected,setSelected]=useState<any>(null),[error,setError]=useState(''),[loading,setLoading]=useState(false),[acting,setActing]=useState(false),[message,setMessage]=useState(''),[actionError,setActionError]=useState('');
   const inFlight=useRef(false),mounted=useRef(true);
   const refresh=async()=>{
@@ -87,18 +90,19 @@ export function MyTasks({onGenerate,onResume,onEdit}:any) {
     finally{inFlight.current=false;if(mounted.current)setLoading(false);}
   };
   useEffect(()=>{mounted.current=true;refresh();const timer=setInterval(refresh,5000);return()=>{mounted.current=false;clearInterval(timer);};},[]);
-  useEffect(()=>{savedFilters=filters;},[filters]);
+  useEffect(()=>{savedFilters=filters; savedHistory=history;},[filters,history]);
   const change=(v:any)=>{setFilters(f=>({...f,...v}));setLimit(20);};
-  const projects=[...new Map(items.map(i=>[i.project_id,i.project_name])).entries()];
-  const batches=[...new Set(items.map(i=>i.creation_id || i.batch_id).filter(Boolean))];
+  const scoped = history ? items : items.filter(mainTask);
+  const projects=[...new Map(scoped.map(i=>[i.project_id,i.project_name])).entries()];
+  const batches=[...new Set(scoped.map(i=>i.creation_id || i.batch_id).filter(Boolean))];
   const draftAction=async(item:any,action:string)=>{setActing(true);try{const draft=await api('workbench_video_draft',item.batch_id,action);if(action==='edit')onEdit(draft);else await refresh();}catch(e){setError(String(e));}finally{setActing(false);}};
   const resumeLegacy=async(item:any)=>{setActing(true);setActionError('');setMessage('正在查询此旧轮次并下载可用视频…');try{const result=await api('workbench_legacy_resume',item.id);await refresh();setMessage(result.message);}catch(e){setMessage('');setActionError(String(e));await refresh();}finally{setActing(false);}};
   const canEdit=(item:any)=>!!item.batch_id && !item.scene_sheet_id && items.filter(i=>i.batch_id===item.batch_id).every(i=>!i.submitted && !i.busy && ['preparing','needs_review','attention','awaiting_approval'].includes(i.queue_phase));
-  const matching=items.filter(i=>(filters.batch==='all'||(i.creation_id || i.batch_id)===filters.batch) && (filters.project==='all'||i.project_id===filters.project) && (filters.provider==='all'||i.provider===filters.provider) &&
+  const matching=scoped.filter(i=>(filters.batch==='all'||(i.creation_id || i.batch_id)===filters.batch) && (filters.project==='all'||i.project_id===filters.project) && (filters.provider==='all'||i.provider===filters.provider) &&
     `${i.submit_id || ''} ${i.task_id || ''} ${i.project_name} ${i.group_number} ${i.prompt || ''}`.toLowerCase().includes(filters.search.trim().toLowerCase()));
   const filtered=matching.filter(i=>filters.status==='all'||i.category===filters.status);
   return <div className="my-tasks">
-    <div className="task-toolbar"><div className="task-search"><Search size={16}/><Input aria-label="搜索任务" placeholder="搜索提示词、项目或任务 ID" value={filters.search} onChange={e=>change({search:e.target.value})}/></div>
+    <div className="task-toolbar"><HistoryToggle checked={history} onChange={v=>{toggleHistory(v);change({project:"all",batch:"all",provider:"all"});}}/><div className="task-search"><Search size={16}/><Input aria-label="搜索任务" placeholder="搜索提示词、项目或任务 ID" value={filters.search} onChange={e=>change({search:e.target.value})}/></div>
       <select aria-label="任务渠道" value={filters.provider} onChange={e=>change({provider:e.target.value})}><option value="all">全部渠道</option><option value="compshare">优云智算 H3</option><option value="dreamina">即梦</option><option value="wan">万相 3.0</option></select>
       <select aria-label="任务来源项目" value={filters.project} onChange={e=>change({project:e.target.value})}><option value="all">全部项目</option>{projects.map(([id,name])=><option key={id} value={id}>{name} · {id.slice(0,6)}</option>)}</select>
       <select aria-label="任务批次" value={filters.batch} onChange={e=>change({batch:e.target.value})}><option value="all">全部批次</option>{batches.map(id=><option key={id} value={id}>批次 {id.slice(0,8)}</option>)}</select>
@@ -120,8 +124,8 @@ export function MyTasks({onGenerate,onResume,onEdit}:any) {
       </div>
       <div className="task-actions"><Button className="task-view-button" variant="outline" onClick={()=>setSelected(item)}>{item.available?'播放 / 详情':'查看详情'}</Button>
         {item.batch_id && item.queue_phase!=='canceled' && <Button variant="outline" onClick={()=>onResume(item.creation_id || item.batch_id)}>继续本批</Button>}
-        {!item.job_id && !item.batch_id && item.submitted && ['running','attention'].includes(item.category) && <Button variant="outline" disabled={acting} title="查询并下载此旧轮次的已提交视频，不重新生成" onClick={()=>resumeLegacy(item)}>继续旧轮次（查询 / 下载）</Button>}
-        {canEdit(item) && <><Button variant="ghost" disabled={acting} onClick={()=>draftAction(item,'edit')}>修改草稿（重新报价）</Button><Button variant="ghost" disabled={acting} onClick={()=>draftAction(item,'remove')}>移除本组草稿</Button></>}
+        {history && !item.job_id && !item.batch_id && item.submitted && ['running','attention'].includes(item.category) && <Button variant="outline" disabled={acting} title="查询并下载此旧轮次的已提交视频，不重新生成" onClick={()=>resumeLegacy(item)}>继续旧轮次（查询 / 下载）</Button>}
+        {history && canEdit(item) && <><Button variant="ghost" disabled={acting} onClick={()=>draftAction(item,'edit')}>修改草稿（重新报价）</Button><Button variant="ghost" disabled={acting} onClick={()=>draftAction(item,'remove')}>移除本组草稿</Button></>}
       </div>
     </article>)}</div>
     {filtered.length>limit && <Button variant="outline" onClick={()=>setLimit(n=>n+20)}>显示更多（还有 {filtered.length-limit} 条）</Button>}

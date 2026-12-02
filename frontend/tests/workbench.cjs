@@ -133,8 +133,17 @@ const assert = require("node:assert/strict");
                 items.push(version);
                 return version;
               }
-              if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:window.__sceneAssets || []};
-              if(name === "scene_verify_asset") return args[0];
+              if(name === "scene_state") return {sheets:window.__sceneSheets || [], assets:window.__sceneAssets || [], timings:window.__timings || {}};
+              if(name === "scene_verify_asset") {
+                window.__sceneAssets = (window.__sceneAssets || []).map(a => a.asset_id === args[0] ? {...a,verified:true} : a);
+                return args[0];
+              }
+              if(name === "scene_archive") {
+                const sheet = window.__sceneSheets.find(s => s.id === args[0]);
+                const updated = {...sheet, archived: args[1]};
+                window.__sceneSheets = window.__sceneSheets.map(s => s === sheet ? updated : s);
+                return updated;
+              }
               if(name === "scene_import_batch_file") {
                 const rows = ['甲','乙'].map((n,i)=>({...window.__sceneSheets[0],id:'batch-'+i,revision:1,
                   batch_name:'换装茶楼',name:'茶楼'+n,channel:i?'wan':'compshare'}));
@@ -172,7 +181,9 @@ const assert = require("node:assert/strict");
               if(name === "scene_image_prompts") return {a:"主角三视图",b:"配角三视图",scene:"无人空镜"};
               if(name === "scene_choose_asset") {
                 const key = args[0];
-                return {asset_id:key, kind:key.endsWith("audio")?"audio":"image", name:key};
+                const asset = {asset_id:key, kind:key.endsWith("audio")?"audio":"image", name:key};
+                if (!(window.__sceneAssets ||= []).some(a => a.asset_id === key)) window.__sceneAssets.push(asset);
+                return asset;
               }
               if(name === "scene_preview") return "about:blank";
               if(name === "scene_queue_preview") {
@@ -251,6 +262,10 @@ const assert = require("node:assert/strict");
                 p.id = "imported"; p.name = "刚导入的视频"; p.groups = []; p.scan = null;
                 window.__imported = true;
                 return true;
+              }
+              if (name === "workbench_legacy_nav") {
+                if (args.length) window.__legacyNav = args[0];
+                return !!window.__legacyNav;
               }
               if (name === "get_state")
                 return {
@@ -441,12 +456,144 @@ const assert = require("node:assert/strict");
       ),
     };
   };
+  async function openLegacyGeneration() {
+    const summary = page.getByText('旧版模式与独立文生视频（备用）',{exact:true});
+    if (await summary.isVisible() && !(await summary.evaluate(el => el.parentElement.open))) await summary.click();
+  }
   async function enterLegacyNavigation() {
     await page.getByRole('heading',{name:'双人场景制作',exact:true}).waitFor();
+    assert.equal(await page.locator('.legacy-nav').count(), 0);
+    await page.getByRole('button',{name:'设置',exact:true}).click();
+    assert.equal(await page.locator('.settings-grid h2:visible').count(), 3);
+    await page.getByText('旧版服务与历史工具（备用）',{exact:true}).click();
+    await page.getByLabel('显示左侧「旧版剧集拆解」菜单').check();
+    assert.ok(await page.getByRole('button',{name:'连接即梦'}).isVisible());
     assert.equal(await page.locator('.legacy-nav').getAttribute('open'), null);
+    await page.getByRole('button',{name:'视频生成',exact:true}).click();
+    await page.getByLabel('显示旧版剧集历史').check();
     await page.getByText('旧版剧集拆解（备用）',{exact:true}).click();
     await page.getByRole('button',{name:'图片组总览',exact:true}).click();
   }
+  async function step4Regression() {
+    await page.goto('about:blank');
+    await page.evaluate(initializeBackend);
+    await page.evaluate(() => {
+      const assets = Array.from({length:11}, (_, i) => ({asset_id:'asset-'+i, kind:i<9?'image':'audio',
+        name:'参考'+i+(i<9?'.png':'.wav'), verified:i!==8 && i!==9}));
+      window.__sceneAssets = assets;
+      window.__sceneSheets = Array.from({length:20},(_,i)=>({id:'card-'+i, revision:2, channel:'wan', name:'片名 '+i,
+        batch_name:i<10?'茶楼':'书房', resolution:'480P',ratio:'4:3',limit:30,include_b_audio:true,setting:'茶楼',a_name:'甲',b_name:'乙',
+        source_copy:i===0?{final:'新稿，AB！'}:{}, shots:[{text:'台词 '+i,seconds:2,speaker:'A',focus:'A',action:''}],
+        assets:{a_image:'asset-'+(i%4),b_image:'asset-'+(4+i%4),
+          scene_image:'asset-8',a_audio:'asset-9',b_audio:'asset-10'}}));
+      window.__timings=Object.fromEntries(window.__sceneSheets.map(s=>[s.id,{seconds:2,segments:1}]));
+      window.__rawProjects=[{id:'scene-card-0',name:'片名 0',batch_name:'茶楼',archived:true}];
+      const media={project_id:'p1',project_name:'双人测试片',group_number:3,available:true,qc_scene_sheet_id:'card-0'};
+      window.__postRows=[{...media,id:'scene-raw',kind:'generation',status:'downloaded',archive_path:'main-raw.mp4'},
+        {...media,id:'scene-final',kind:'post',status:'complete',path:'main.mp4',source_path:'main-raw.mp4'},
+        {id:'old-part',project_id:'p1',kind:'generation',assembly_id:'joined',status:'downloaded',available:true},
+        {id:'old-failed',project_id:'p1',kind:'generation',status:'failed',available:false},
+        {id:'old-post-failed',project_id:'p1',kind:'post',status:'failed',available:false}];
+      const task={category:'draft',phase:'awaiting_approval',references:[],part:1,part_count:1};
+      window.__tasksOverride=[{...task,id:'task-main',project_id:'scene-card-0',project_name:'新任务',provider:'wan',batch_id:'main-batch'},
+        {...task,id:'task-old',project_id:'p1',project_name:'旧任务',provider:'dreamina',batch_id:'old-batch'}];
+      window.__videoJobs=window.__tasksOverride.flatMap(row=>[row,{...row,id:row.id+'done',batch_id:row.batch_id+'done',submit_id:'sent'}]);
+    });
+    await page.setContent(fs.readFileSync(path.join(validation,'workbench.html'),'utf8'));
+    const card=page.getByRole('article',{name:'片名 0',exact:true});
+    await card.getByRole('img').nth(2).waitFor();
+    assert.equal(await page.locator('.scene-card').count(),20);
+    assert.equal(await page.locator('.scene-triptych img').count(),60);
+    const calls=await page.evaluate(()=>window.__calls.filter(([n])=>n==='scene_preview').map(([,id])=>id));
+    assert.equal(calls.length,11);
+    assert.equal(new Set(calls.filter(id=>Number(id.split('-')[1])<9)).size,9);
+    await card.getByText('净字数 4 · 1 镜 · 约 2.0 秒 · 1 段').waitFor();
+    await card.getByText('新稿，AB！').waitFor();
+    await card.getByRole('button',{name:'展开全文'}).click();
+    await card.getByRole('checkbox').check();
+    assert.equal(await page.getByRole('region',{name:'制作单编辑器'}).count(),0);
+    const pending=page.locator('.review-item').first();
+    await pending.getByText(/用于 20 条/).waitFor();
+    await pending.getByRole('button',{name:'查看大图',exact:true}).click();
+    await page.getByRole('dialog').getByRole('button',{name:'核对通过'}).click();
+    await page.keyboard.press('Escape');
+    const audioReview=page.locator('.review-item').filter({has:page.locator('audio[aria-label="参考9.wav"]')});
+    await audioReview.getByRole('button',{name:'核对通过'}).click();
+    await page.getByText('当前列表全部 11 项素材已核对通过').waitFor();
+    assert.equal(await page.getByText('5/5 已核对',{exact:true}).count(),20);
+    await page.getByRole('button',{name:'展开查看素材'}).click();
+    assert.equal(await page.locator('.review-item audio').count(),2);
+    await card.getByRole('button',{name:'查看 / 编辑分镜'}).click();
+    assert.ok(await page.getByLabel('完整口播文案').isVisible());
+    assert.ok(await card.evaluate(el=>el.classList.contains('editing')));
+    assert.equal(await page.getByText('有未保存的修改',{exact:true}).count(),0);
+    assert.ok(!await page.getByLabel('生成通道').isVisible());
+    await page.getByLabel('完整口播文案').fill('未保存');
+    page.once('dialog',d=>d.dismiss());
+    await page.getByRole('button',{name:'关闭编辑器'}).click();
+    assert.equal(await page.getByLabel('完整口播文案').inputValue(),'未保存');
+    page.once('dialog',d=>d.accept());
+    await page.getByRole('button',{name:'关闭编辑器'}).click();
+    await page.getByLabel('搜索制作单').fill('ab');
+    assert.equal(await page.locator('.scene-card').count(),1);
+    page.once('dialog',d=>d.accept());
+    await card.getByRole('button',{name:'归档到历史'}).click();
+    await card.waitFor({state:'detached'});
+    await page.getByLabel('显示已归档历史制作单').check();
+    await card.getByRole('button',{name:'恢复出历史'}).click();
+    await page.getByLabel('显示已归档历史制作单').uncheck();
+    await card.waitFor();
+    for (const [name,selector,filter,id] of [
+      ['原片库','.media-card','素材项目筛选','p1'], ['我的任务','.task-row','任务来源项目','p1'],
+      ['后期制作','.post-table .table-row','后期项目筛选','p1'], ['成片库','.media-card','成片项目或制作单筛选','p1']
+    ]) {
+      await page.getByRole('button',{name,exact:true}).click();
+      if(name==='后期制作') await page.getByLabel('后期版本筛选').selectOption('all');
+      await page.locator(selector).first().waitFor();
+      assert.equal(await page.getByRole('button',{name:'创作助手',exact:true}).count(),0);
+      const project=page.getByLabel(filter,{exact:true});
+      assert.equal(await project.locator('option[value="'+id+'"]').count(),0);
+      const count=await page.locator(selector).count();
+      assert.equal(count,name==='后期制作'?2:1);
+      if(name==='原片库') {
+        assert.equal(await page.getByRole('button',{name:'来源项目'}).count(),0);
+        assert.doesNotMatch(await page.locator(selector).innerText(),/第\s*3\s*组/);
+        assert.equal(await page.getByLabel('素材状态筛选').locator('option[value="ir_on"]').count(),0);
+      }
+      if(name!=='我的任务'){
+        await project.selectOption('batch:茶楼');
+        assert.equal(await page.locator(selector).count(),count);
+      }
+      const toggle=page.getByLabel('显示旧版剧集历史');
+      assert.equal(await toggle.isChecked(),false);
+      await toggle.check();
+      const allCount = {'原片库':4,'我的任务':2,'后期制作':4,'成片库':3}[name];
+      assert.equal(await page.locator(selector).count(),allCount);
+      if (name==='成片库' || name==='原片库') {
+        const missing=page.locator(selector).filter({hasText:'本地暂无可播放文件'});
+        assert.ok(await missing.getByRole('button',{name:'预览',exact:true}).isDisabled());
+      }
+      assert.equal(await project.locator('option[value="'+id+'"]').count(),1);
+      await toggle.uncheck();
+      assert.equal(await page.locator(selector).count(),count);
+    }
+    await page.getByRole('button',{name:'视频生成',exact:true}).click();
+    const drafts=page.getByRole('region',{name:'待确认费用的草稿批次'}), recent=page.getByRole('region',{name:'最近已提交批次'});
+    await drafts.getByRole('button',{name:'去核对费用'}).waitFor();
+    assert.equal(await recent.getByRole('button').count(),1);
+    await page.getByLabel('显示旧版剧集历史').check();
+    assert.equal(await drafts.getByRole('button').count(),2);
+    assert.equal(await recent.getByRole('button').count(),2);
+    assert.ok(!await page.getByLabel('生成方式').isVisible());
+    await openLegacyGeneration();
+    await page.getByLabel('生成方式').waitFor();
+    await page.getByRole('button',{name:'前往双人场景制作'}).click();
+    await card.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.__unexpectedCalls || []),[]);
+    assert.deepEqual(errors,[]);
+    console.log('PASS: Step 4 · 20 cards, 9 unique images and 2 audio previews, shared verification, search, editor, archive and restore, four reversible history filters and batch landing page');
+  }
+  await step4Regression();
   // Match pywebview.create_window(html=...): an opaque about:blank origin, not secure file://.
   await page.goto('about:blank');
   await page.evaluate(initializeBackend);
@@ -465,6 +612,7 @@ const assert = require("node:assert/strict");
   );
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "视频生成", exact: true }).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   await page.getByLabel('生成方式').selectOption('wan');
   await page.getByLabel('万相提示词').fill('月光下的小猫');
@@ -490,6 +638,7 @@ const assert = require("node:assert/strict");
   await page.getByLabel('台词正文').fill('切页后保留草稿');
   await page.getByRole('button',{name:'导入与拆解',exact:true}).click();
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
+  await openLegacyGeneration();
   assert.equal(await page.getByLabel('台词正文').inputValue(),'切页后保留草稿');
   await page.getByLabel('台词正文').fill('');
   await page.getByLabel('台词正文').fill('新台词');
@@ -822,8 +971,10 @@ const assert = require("node:assert/strict");
   assert.equal(await crowded.count(),0);
   await page.keyboard.press("Escape");
   await page.evaluate(() => { delete window.__postRows; delete window.__rawProjects; });
+  assert.equal(await page.getByRole("button", { name: "创作助手", exact: true }).count(), 0);
+  await page.getByRole("button", {name:"导入与拆解",exact:true}).click();
   await page.getByRole("button", { name: "创作助手", exact: true }).click();
-  await page.getByText(/创作助手用于旧剧项目/).waitFor();
+
   await page.getByText("Agent 已连接", {exact: true}).waitFor();
   assert.equal(await page.evaluate(() => window.__calls.filter(v => v[0] === "agent_models").length), 0);
   await page.getByRole("button", { name: "设置", exact: true }).click();
@@ -850,7 +1001,7 @@ const assert = require("node:assert/strict");
     path: path.resolve(__dirname, "../../validation/workbench-small.png"),
   });
   await page.setViewportSize({ width: 1560, height: 920 });
-  await page.getByRole("button", { name: "收起助手" }).click();
+  assert.ok(await page.locator(".agent-panel").evaluate(el => el.classList.contains("closed")));
   await page.getByRole("button", {name: "导入与拆解", exact: true}).click();
   await page.screenshot({
     path: path.resolve(__dirname, "../../validation/workbench-projects.png"),
@@ -975,6 +1126,7 @@ const assert = require("node:assert/strict");
   const before = await page.evaluate(()=>window.__calls.length);
   await page.evaluate(()=>{window.__agentBusy=true;});
   await page.locator('.overview-group').filter({hasText:'另一集'}).getByRole('button',{name:'仅生成本组',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   assert.equal(await page.getByLabel('素材来源',{exact:true}).inputValue(),'other');
   assert.equal(await page.locator('.video-source input').isChecked(),true);
@@ -985,6 +1137,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:'图片组总览',exact:true}).click();
   await page.getByRole('button',{name:'查看第一集第1组',exact:true}).click();
   await page.getByRole('dialog').getByRole('button',{name:'仅生成本组',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   assert.equal(await page.getByLabel('素材来源',{exact:true}).inputValue(),'p1');
   console.log('PASS: overview card and detail hand off exact cross-project selection while Agent runs; no implicit submission');
@@ -1010,9 +1163,11 @@ const assert = require("node:assert/strict");
   await page.getByRole('heading',{name:'图片组总览',exact:true}).waitFor();
   await page.evaluate(()=>{window.__failApi={workbench_video_preset:'测试配置读取失败'};});
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByText(/生成配置加载失败：.*测试配置读取失败/).waitFor();
   await page.evaluate(()=>{window.__failApi={};});
   await page.getByRole('button',{name:'重试生成配置',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   await page.getByRole('button',{name:'来源图片组',exact:true}).click();
   await page.evaluate(()=>{window.__failApi={workbench_group_image:'测试图片读取失败'};});
@@ -1029,6 +1184,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:'图片组总览',exact:true}).click();
   await page.getByRole('button',{name:'选择筛选结果',exact:true}).click();
   await page.getByRole('button',{name:'生成所选 2 组视频',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByText('本次生成：2 组 · 2 个来源',{exact:true}).waitFor();
   assert.equal(await page.locator('.selected-source-list > div').count(),2);
   const batchBefore=await page.evaluate(()=>window.__calls.length);
@@ -1042,6 +1198,7 @@ const assert = require("node:assert/strict");
 
   await page.getByRole('button',{name:'我的任务',exact:true}).click();
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByText('本次生成：2 组 · 2 个来源',{exact:true}).waitFor();
   await page.getByLabel('素材来源',{exact:true}).selectOption('other');
   assert.equal(await page.locator('.video-source input').isChecked(),true);
@@ -1066,6 +1223,7 @@ const assert = require("node:assert/strict");
   await page.waitForFunction(()=>!!window.__releaseCreation);
   await page.getByRole('button',{name:'我的任务',exact:true}).click();
   await page.getByRole('button',{name:'视频生成',exact:true}).click();
+  await openLegacyGeneration();
   assert.equal(await page.getByRole('button',{name:'正在准备本批…',exact:true}).isEnabled(),false);
   await page.evaluate(()=>{window.__holdCreation=false;window.__releaseCreation();delete window.__releaseCreation;});
   await page.getByText('2 个完整视频 · 2 段',{exact:true}).waitFor();
@@ -1083,6 +1241,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:'生成所选 2 组视频',exact:true}).click();
   await page.evaluate(()=>{window.__holdCreation=false;window.__releaseCreation();delete window.__releaseCreation;});
   await page.getByRole('button',{name:'准备并查看费用',exact:true}).waitFor();
+  await openLegacyGeneration();
   await page.getByText('本次生成：2 组 · 2 个来源',{exact:true}).waitFor();
   // Partial failure retains only the failed source for an explicit retry.
   await page.getByRole('button',{name:'图片组总览',exact:true}).click();
@@ -1175,6 +1334,7 @@ const assert = require("node:assert/strict");
   await quoteReview.getByRole('button',{name:'返回调整',exact:true}).click();
   // Editing a complete group invalidates both quotes and restores its requested content.
   await page.getByRole('button',{name:'修改本组草稿',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   assert.ok(await page.evaluate(()=>window.__videoJobs.slice(0,2).every(j=>j.phase==='canceled' && j.card===null)));
   assert.equal(await page.evaluate(n=>window.__calls.slice(n).filter(c=>c[0]==='workbench_video_approve_batch').length,batchBefore),1);
@@ -1196,6 +1356,7 @@ const assert = require("node:assert/strict");
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_video_create_batch').length),checksBefore);
   await page.getByRole('button',{name:'我的任务',exact:true}).click();
   await page.getByRole('button',{name:'修改草稿（重新报价）',exact:true}).click();
+  await openLegacyGeneration();
   await page.getByLabel('台词正文').waitFor();
   assert.equal(await page.evaluate(()=>window.__videoJobs.find(j=>j.id==='other-batch').phase),'canceled');
   console.log('PASS: failed automatic checks block creation; task batch filters, bounded long details, resume without creation and complete-group editing');
@@ -1219,6 +1380,7 @@ const assert = require("node:assert/strict");
   assert.deepEqual(await page.evaluate(()=>window.__unexpectedCalls || []),[]);
   console.log('PASS: cross-project batch handoff, repeated group IDs, saved scope, partial failure retry, exact payment preview, reversible deletion and compact UI');
   await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
+  await page.getByRole('button',{name:'新建制作单'}).click();
   await page.getByLabel('制作单名称').fill('场景回归');
   await page.getByLabel('A · 主角',{exact:true}).fill('甲');
   await page.getByLabel('B · 配角',{exact:true}).fill('乙');
@@ -1226,11 +1388,14 @@ const assert = require("node:assert/strict");
   await page.getByLabel('台词',{exact:true}).fill('我来说，你听。');
   await page.getByLabel('画面拍谁').selectOption('B');
   await page.getByText('第 1 段 · 镜头 1 · 预计 3 秒').waitFor();
+  await page.getByText('高级选项与单条工具',{exact:true}).click();
   assert.ok(await page.getByRole('button',{name:'导出制作包'}).isDisabled());
   await page.getByRole('button',{name:'保存制作单'}).click();
   await page.getByText('制作单已保存',{exact:true}).waitFor();
   await page.getByRole('button',{name:'图片组总览',exact:true}).click();
   await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
+  await page.getByRole('button',{name:'查看 / 编辑分镜'}).click();
+  await page.getByText('高级选项与单条工具',{exact:true}).click();
   assert.equal(await page.getByLabel('画面拍谁').inputValue(),'B');
   assert.equal(await page.getByLabel('说话人').inputValue(),'A');
   await page.screenshot({path:path.join(validation,'scene-production.png')});
@@ -1268,6 +1433,8 @@ const assert = require("node:assert/strict");
   assert.ok(!sceneCalls.some(c=>c[0]==='workbench_video_approve'));
   console.log('PASS: scene asset locks, half-second shots, one-audio preview and enqueue without approval');
   await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
+  await page.getByRole('button',{name:'查看 / 编辑分镜'}).click();
+  await page.getByText('高级选项与单条工具',{exact:true}).click();
   await page.getByText('准备生图提示词与声线', {exact:true}).click();
   const voiceHints = page.getByText(/万相 3\.0 直接提取已绑定参考音频的原声/);
   assert.equal(await voiceHints.count(), 0);
@@ -1312,21 +1479,19 @@ const assert = require("node:assert/strict");
   assert.equal(await list.locator('input:checked').count(),2);
   assert.equal(await list.getByLabel('按批次筛选').inputValue(),'换装茶楼');
   await list.getByText('茶楼甲 · 待补绑 统一场景图').waitFor();
-  const verify=page.locator('.scene-reference').first();
-  await verify.getByRole('button',{name:'核对通过'}).click();
-  await verify.getByText('已锁定').waitFor();
+  await list.getByRole('article',{name:'茶楼甲',exact:true}).getByRole('button',{name:'查看 / 编辑分镜'}).click();
   assert.ok(await list.getByRole('button',{name:'批量送入生成队列'}).isEnabled());
   await page.getByLabel('制作单名称').fill('暂未保存');
   await list.getByText('当前制作单有未保存修改，请先保存后再批量入队').waitFor();
   assert.ok(await list.getByRole('button',{name:'批量送入生成队列'}).isDisabled());
   page.once('dialog',d=>d.accept());
   await page.getByRole('button',{name:'重新载入',exact:true}).click();
-  await page.waitForFunction(()=>document.querySelector('[aria-label="选择场景制作单"]')?.value==='batch-0');
+  await page.waitForFunction(()=>document.querySelector('.scene-editor h2')?.textContent.includes('茶楼甲'));
   await page.getByRole('button',{name:'复制当前单'}).click();
-  await page.waitForFunction(()=>document.querySelector('[aria-label="选择场景制作单"]').value==='copy');
+  await list.getByRole('article',{name:'茶楼甲（副本）'}).waitFor();
   page.once('dialog',d=>d.accept());
   await page.getByRole('button',{name:'删除当前单'}).click();
-  await page.waitForFunction(()=>!document.querySelector('[aria-label="选择场景制作单"] option[value="copy"]'));
+  await list.getByRole('article',{name:'茶楼甲（副本）'}).waitFor({state:'detached'});
   await list.getByLabel('批量换图槽位').selectOption('scene_image');
   await list.getByRole('button',{name:'批量套用图片'}).click();
   await page.getByText('已为 2 张制作单套用图片').waitFor();
@@ -1432,6 +1597,7 @@ const assert = require("node:assert/strict");
   });
   await page.getByRole('button',{name:'刷新总览'}).click();
   const rawProject=page.getByLabel('素材项目筛选');
+  await page.getByLabel('显示旧版剧集历史').uncheck();
   await rawProject.selectOption('batch:预审批次');
   const leafToggle=page.getByLabel('仅显示每条最新终版（隐藏已替代父版本）');
   assert.ok(await leafToggle.isChecked());

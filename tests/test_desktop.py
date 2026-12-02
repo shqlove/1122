@@ -31,7 +31,12 @@ def test_restart_restores_selected_project_and_conversation(tmp_path):
     api, service, first, second = make_api(tmp_path)
     api.select_project(first['id'])
     api._agent._message(first['id'], 'user', '之前的提示词')
+    assert not api.workbench_legacy_nav()
+    assert api.workbench_legacy_nav(True)
     restarted = DesktopAPI(service)
+    assert restarted.workbench_legacy_nav()
+    assert not restarted.workbench_legacy_nav(False)
+    assert not api.workbench_legacy_nav()
     assert restarted.current == first['id']
     assert restarted.agent_state(first['id'])['messages'][0]['text'] == '之前的提示词'
 

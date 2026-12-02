@@ -385,6 +385,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               int((re.search(r'第(\d+)组', Path(job['source']).name) or [None, '0'])[1]),
                               'group_ids': parent.get('group_ids') or linkage.get('group_ids'),
                               'source_id': parent.get('id'), 'source_path': job['source'],
+                              'scene_sheet_id': parent.get('scene_sheet_id'), 'model': parent.get('model'),
                               'source_kind': parent.get('kind'), 'qc_status': parent.get('qc_status'),
                               'qc_scene_sheet_id': parent.get('qc_scene_sheet_id'),
                               'width': job.get('media', {}).get('width') or parent.get('width'),
@@ -435,7 +436,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         from .scene_sheet import SceneSheets
         scene_projects = []
         if (qc.root / 'scene-sheets').is_dir():
-            scene_projects = [{'id': 'scene-' + s['id'], 'name': s['name'], 'batch_name': s.get('batch_name', '')}
+            scene_projects = [{'id': 'scene-' + s['id'], 'name': s['name'], 'batch_name': s.get('batch_name', ''),
+                               'archived': bool(s.get('archived'))}
                               for s in SceneSheets(qc.root).sheets()]
         return {'items': items, 'projects': projects, 'scene_projects': scene_projects, 'groups': all_groups, 'runs': sorted(runs, key=lambda r: r.get('started_at', 0), reverse=True),
                 'post_available': (self._post_root() / 'postprocess.py').is_file()}

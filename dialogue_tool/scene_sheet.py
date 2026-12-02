@@ -32,6 +32,7 @@ def normalize_sheet(data):
     sheet = {'ratio': '4:3', 'limit': 15, 'channel': 'compshare', 'resolution': '480P',
              'use_context_ir': True, 'source_copy': {}, 'rounds': {}, 'a_look': '', 'b_look': '',
              'a_voice_desc': '', 'b_voice_desc': '', 'asset_reviews': {}, 'assets': {}, **data}
+    sheet['archived'] = data.get('archived') is True
     if sheet['channel'] == 'wan':
         sheet.setdefault('prompt_extend', False)
         sheet.setdefault('include_b_audio', True)
@@ -345,7 +346,18 @@ class SceneSheets:
     def duplicate(self, key):
         with workflow_lock(self.folder):
             sheet = self.load(key)
-            return self.save(dict(sheet, id='', revision=0, name=sheet['name'] + '（副本）'))
+            return self.save(dict(sheet, id='', revision=0, archived=False, name=sheet['name'] + '（副本）'))
+
+    def set_archived(self, sheet_id, archived: bool):
+        from .workbench import save_json
+        if type(archived) is not bool:
+            raise ValueError('归档状态须为布尔值')
+        with workflow_lock(self.folder):
+            path = self._path(sheet_id)
+            data = json.loads(path.read_text('utf8'))
+            if data.get('archived', False) != archived:
+                save_json(path, {**data, 'archived': archived})
+            return self.load(sheet_id)
 
     def delete(self, key):
         with workflow_lock(self.folder):
@@ -379,6 +391,7 @@ class SceneSheets:
             if revision != data['revision'] or (data.get('id') and not old):
                 raise ValueError('制作单已在其他窗口更改，请重新载入')
             if old:
+                data['archived'] = old.get('archived') is True
                 from .workbench import save_json
                 snapshot = self.folder / 'revisions' / key / f'{revision}.json'
                 if not snapshot.exists():

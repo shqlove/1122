@@ -264,10 +264,32 @@ class DesktopAPI(WorkbenchMixin):
         save_key(key)
         return self.wan_key_status()
 
+    @staticmethod
+    def _scene_timing(sheet):
+        try:
+            parts = plan_segments(sheet)
+        except (ValueError, TypeError, KeyError):
+            return None  # Incomplete drafts can still be opened and edited.
+        return {'seconds': sum(p['seconds'] for p in parts), 'segments': len(parts)}
+
+    def workbench_legacy_nav(self, enabled=None):
+        """Persist the navigation preference for desktop webviews without localStorage."""
+        from .workbench import read_json, save_json
+        path = self._service.projects.root / 'workbench-show-legacy-nav.json'
+        with self.lock:
+            if enabled is not None:
+                if type(enabled) is not bool:
+                    raise ValueError('旧版菜单开关须为布尔值')
+                save_json(path, enabled)
+                return enabled
+            return path.is_file() and read_json(path) is True
+
     def scene_state(self):
         store = self._scene_store()
         assets = store.asset_catalog(self._service.config)
-        return {'sheets': store.sheets(), 'assets': assets}
+        sheets = store.sheets()
+        return {'sheets': sheets, 'assets': assets,
+                'timings': {s['id']: self._scene_timing(s) for s in sheets}}
 
     def scene_save(self, sheet):
         return self._scene_store().save(sheet)
@@ -283,6 +305,9 @@ class DesktopAPI(WorkbenchMixin):
 
     def scene_duplicate(self, sheet_id):
         return self._scene_store().duplicate(sheet_id)
+
+    def scene_archive(self, sheet_id, archived=True):
+        return self._scene_store().set_archived(sheet_id, archived)
 
     def scene_delete(self, sheet_id):
         return self._scene_store().delete(sheet_id)

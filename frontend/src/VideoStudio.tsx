@@ -8,7 +8,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Badge } from '@/components/ui/badge';
 
-export const wanModel = 'wan3.0-video';
+import { wanModel, HistoryToggle, mainTask } from "./HistoryScope";
+export { wanModel };
 const wanDefaults = {model:wanModel, common_prompt:'', duration:5, resolution:'480P', ratio:'adaptive'};
 const fee = (provider:string, amount:number) => provider==='wan' ? `¥${(amount/100).toFixed(2)}` : `${amount} 积分`;
 export const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte=>byte.toString(16).padStart(2,'0')).join('');
@@ -66,7 +67,7 @@ async function createBatch(scope:VideoSource[], form:any, voiceSource:string) {
   }
 }
 
-export function selectVideoSources(selection:VideoSource[]) {if(!creation.pending)publishCreation({pending:false});saved={...saved,pid:selection[0]?.project_id || '',selection,batchKey:null,batchIds:[],...(selection.length && saved?.form?.model===wanModel ? {form:null} : {})};}
+export function selectVideoSources(selection:VideoSource[]) {if(!creation.pending)publishCreation({pending:false});saved={...saved,openTools:!!selection.length,pid:selection[0]?.project_id || '',selection,batchKey:null,batchIds:[],...(selection.length && saved?.form?.model===wanModel ? {form:null} : {})};}
 export function selectVideoSource(pid:string, gids:string[]) {selectVideoSources(gids.map(group_id=>({project_id:pid,group_id})));}
 
 function SourceImage({pid,gid,side}: any) {
@@ -82,8 +83,8 @@ function SourceImage({pid,gid,side}: any) {
   return <div ref={container} style={{width:'48%',minHeight:70}}>{error ? <div className="notice error" role="alert">参考图 {side.toUpperCase()} 加载失败：{error}<Button size="sm" variant="outline" onClick={()=>setAttempt(v=>v+1)}>重试图片 {side.toUpperCase()}</Button></div> : src ? <img src={src} onError={()=>setError('图片文件无法显示')} alt={`参考图 ${side.toUpperCase()}`} style={{width:'100%',borderRadius:8}}/> : <p className="muted">正在读取参考图 {side.toUpperCase()}…</p>}</div>;
 }
 
-export function resumeVideoBatch(batchKey:string) {if(!creation.pending)publishCreation({pending:false});saved={...saved,batchKey,batchIds:[]};}
-export function editVideoDraft(draft:any) {if(!creation.pending)publishCreation({pending:false});saved={...saved,pid:draft.scope[0]?.project_id,selection:draft.scope,form:draft.config,voiceSource:draft.voice_source || 'baseline',batchKey:null,batchIds:[],request:null};}
+export function resumeVideoBatch(batchKey:string) {if(!creation.pending)publishCreation({pending:false});saved={...saved,openTools:false,batchKey,batchIds:[]};}
+export function editVideoDraft(draft:any) {if(!creation.pending)publishCreation({pending:false});saved={...saved,openTools:true,pid:draft.scope[0]?.project_id,selection:draft.scope,form:draft.config,voiceSource:draft.voice_source || 'baseline',batchKey:null,batchIds:[],request:null};}
 const speechMatch = (prompt:string) => /(?:说出台词|台词|说出对白)\s*[：:]?\s*[“「](.*?)[”」]/s.exec(prompt || '');
 const speech = (prompt:string) => speechMatch(prompt)?.[1] || '';
 const withSpeech = (prompt:string,value:string) => {const m=speechMatch(prompt);if(!m)return prompt;const a=m.index+m[0].search(/[“「]/)+1;return prompt.slice(0,a)+value+prompt.slice(a+m[1].length);};
@@ -118,7 +119,8 @@ function VideoCard({parts,onReview,onEdit,onRemove,onRetry,onOpenRaw,pending}:an
   </article>;
 }
 
-export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpenRaw}: any) {
+export function VideoStudio({history,toggleHistory,onOpenScenes,initialProjectId,initialGroupIds,onOpenTasks,onOpenRaw}: any) {
+  const [legacyOpen, setLegacyOpen] = useState(!!saved?.openTools);
   const [sources,setSources]=useState<any[]>([]),[models,setModels]=useState<any[]>([]),[rows,setRows]=useState<any[]>([]);
   const [pid,setPid]=useState(saved?.pid || initialProjectId || '');
   const [selection,setSelection]=useState<VideoSource[]>(saved?.selection || (initialGroupIds || []).map((group_id:string)=>({project_id:initialProjectId,group_id})));
@@ -130,8 +132,9 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
   const loadSources=()=>{setSourcesLoading(true);api('workbench_video_sources').then(v=>{setSources(v);setSourceError('');setPid((old:string)=>old || v[0]?.id || '');}).catch(e=>setSourceError(String(e))).finally(()=>setSourcesLoading(false));};
   const loadPreset=()=>api('workbench_video_preset').then(v=>{setPreset(v);setForm((old:any)=>old || v);setPresetError('');}).catch(e=>setPresetError(String(e)));
   const loadModels=()=>api('workbench_video_models').then(v=>{setModels(v);setModelError('');}).catch(e=>setModelError(String(e)));
-  useEffect(()=>{loadSources();loadPreset();loadModels();refresh();api('workbench_video_voice').then(v=>setVoice(v.url)).catch(()=>{});const timer=setInterval(refresh,2500);return()=>clearInterval(timer);},[]);
-  useEffect(()=>{saved={...saved,pid,selection,form,voiceSource,batchKey,batchIds};},[pid,selection,form,voiceSource,batchKey,batchIds]);
+  useEffect(()=>{if(legacyOpen){loadSources();loadPreset();loadModels();api('workbench_video_voice').then(v=>setVoice(v.url)).catch(()=>{});}},[legacyOpen]);
+  useEffect(()=>{refresh();const timer=setInterval(refresh,2500);return()=>clearInterval(timer);},[]);
+  useEffect(()=>{saved={...saved,pid,selection,form,voiceSource,batchKey,batchIds,openTools:false};},[pid,selection,form,voiceSource,batchKey,batchIds]);
   useEffect(()=>{if(creationState.result && selection===creationState.scope){setSelection(remainingSources(selection,creationState.result));setBatchKey(creationState.batchKey);setBatchIds(creationState.batchIds);refresh();loadSources();}},[creationState]);
   const otherDraft=useRef<any>(null);
   const wanRequest=useRef<{signature:string,id:string} | null>(null);
@@ -143,8 +146,9 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
   const current=rows.filter(r=>r.phase!=='canceled' && (batchOf(r)===batchKey || batchIds.includes(r.id)));
   const videos=[...new Set(current.map(r=>r.batch_id || r.id))].map(id=>current.filter(r=>(r.batch_id || r.id)===id).sort((a,b)=>a.part-b.part));
   const submitted=current.filter(r=>r.submit_id || r.task_id);
-  const recent=[...new Set(rows.filter(r=>r.submit_id || r.task_id).map(batchOf))].filter(Boolean).slice(0,3);
-  const draftRows=rows.filter(r=>!r.submit_id && !r.task_id && ['preparing','needs_review','awaiting_approval','attention'].includes(r.phase));
+  const scoped = history ? rows : rows.filter(r => mainTask(r) || r.model === wanModel);
+  const recent=[...new Set(scoped.filter(r=>r.submit_id || r.task_id).map(batchOf))].filter(Boolean).slice(0,3);
+  const draftRows=scoped.filter(r=>!r.submit_id && !r.task_id && ['preparing','needs_review','awaiting_approval','attention'].includes(r.phase));
   const drafts=[...new Set(draftRows.map(batchOf))].filter(Boolean);
   const wanBatch=current.length>0 && current.every(row=>row.model===wanModel);
   const outstanding=current.filter(r=>!r.submit_id && !r.task_id);
@@ -158,7 +162,7 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
   const totalLabel=(values:any[])=>values.map(t=>`${values.length>1?providerName(t.provider)+' ':''}${fee(t.provider,t.total)}`).join(' + ');
   const run=async(fn:()=>Promise<void>)=>{setPending(true);setError('');try{await fn();await refresh();}catch(e){setError(String(e));}finally{setPending(false);}};
   const newBatch=()=>{setBatchKey(null);setBatchIds([]);setApproval(null);publishCreation({pending:false});};
-  const edit=async(id:string)=>run(async()=>{const draft=await api('workbench_video_draft',id,'edit');editVideoDraft(draft);setSelection(draft.scope);setPid(draft.scope[0]?.project_id || pid);setForm(draft.config);setVoiceSource(draft.voice_source || 'baseline');newBatch();});
+  const edit=async(id:string)=>run(async()=>{const draft=await api('workbench_video_draft',id,'edit');editVideoDraft(draft);setSelection(draft.scope);setPid(draft.scope[0]?.project_id || pid);setForm(draft.config);setVoiceSource(draft.voice_source || 'baseline');setLegacyOpen(true);newBatch();});
   const locked=form?.baseline_id==='h3-first-v1',isH3=form?.model==='MiniMax-H3',capability=isH3?h3:models.find(m=>m.model===form?.model);
   const switchModel=(id:string)=>{if(id==='MiniMax-H3'){setForm({...preset,common_prompt:form.common_prompt,baseline_id:'custom'});return;}const m=models.find(m=>m.model===id);if(m)setForm({model:id,baseline_id:'custom',duration:15,ratio:'16:9',resolution:m.resolutions.includes('720p')?'720p':m.resolutions[0],common_prompt:form.common_prompt,prompt_mode:'shared',preserve_prompt:true,audio_first:false,auto_split_dialogue:false});};
   const toggleWan=()=>{
@@ -177,11 +181,13 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
     setBatchIds(result.job_ids);
   });
   return <div className="video-studio">
-    <div className="section-heading wrap"><div><h2>{batchKey?'本次批次':'准备本次视频'}</h2><p className="muted">{wanScene?'核对分镜、参考图与音色 → 确认人民币费用':(batchKey ? wanBatch : isWan)?'填写画面描述 → 核对人民币费用 → 确认生成':'选图片组 → 填台词 → 看本次费用 → 确认生成'}</p></div><Button variant="outline" onClick={onOpenTasks}>查看我的任务</Button></div>
+    <div className="section-heading wrap"><div><h2>{batchKey?'本次批次':'双人场景批次'}</h2>{batchKey && <p className="muted">{wanScene?'核对分镜、参考图与音色 → 确认人民币费用':(batchKey ? wanBatch : isWan)?'填写画面描述 → 核对人民币费用 → 确认生成':'选图片组 → 填台词 → 看本次费用 → 确认生成'}</p>}</div><Button variant="outline" onClick={onOpenTasks}>查看我的任务</Button></div>
     {(error || creationState.error) && <p className="notice error" role="alert">{error || creationState.error}</p>}
     {adding && <p className="notice" role="status">{creationState.phase || '正在核对图片检查记录…'} · 可切换页面，准备会继续。</p>}
-    {!batchKey && !!drafts.length && <section className="batch-scope" aria-label="待确认费用的草稿批次">
+    {!batchKey && <HistoryToggle checked={history} onChange={toggleHistory}/>}
+    {!batchKey && <section className="batch-scope" aria-label="待确认费用的草稿批次">
       <h3>待确认费用的草稿批次</h3>
+      {!drafts.length && <p className="muted">暂无待确认草稿</p>}
       {drafts.map(id=>{
         const batch=rows.filter(r=>batchOf(r)===id && r.phase!=='canceled');
         const channels=[...new Set(batch.map(r=>r.model===wanModel?'万相 3.0':r.model==='MiniMax-H3'?'优云智算 H3':'即梦'))];
@@ -191,8 +197,8 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
         </div>;
       })}
     </section>}
-    {!batchKey && <label className="source-select">生成方式<select aria-label="生成方式" disabled={adding || pending} value={isWan?'wan':'group'} onChange={toggleWan}><option value="group">图片组参考视频 · H3 / 即梦</option><option value="wan">文生视频 · 万相 3.0</option></select></label>}
-    {!batchKey && !!recent.length && <section className="batch-scope" aria-label="最近已提交批次"><h3>最近已提交批次</h3>{recent.map(id=>{const batch=rows.filter(r=>batchOf(r)===id);return <div className="row between wrap" key={id}><span>{batch[0].source_project_name} · 批次 {id.slice(0,8)} · 平台已生成 {batch.filter(platformDone).length}/{batch.length} 段 · 已下载 {batch.filter(localDone).length}/{batch.length} 段</span><Button size="sm" variant="outline" onClick={()=>{setBatchKey(id);setBatchIds([]);}}>查看本批进度</Button></div>;})}</section>}
+
+    {!batchKey && <section className="batch-scope" aria-label="最近已提交批次"><h3>最近已提交批次</h3>{!recent.length && <p className="muted">暂无已提交批次</p>}{recent.map(id=>{const batch=rows.filter(r=>batchOf(r)===id);return <div className="row between wrap" key={id}><span>{batch[0].source_project_name} · 批次 {id.slice(0,8)} · 平台已生成 {batch.filter(platformDone).length}/{batch.length} 段 · 已下载 {batch.filter(localDone).length}/{batch.length} 段</span><Button size="sm" variant="outline" onClick={()=>{setBatchKey(id);setBatchIds([]);}}>查看本批进度</Button></div>;})}</section>}
     {batchKey ? <>
       <section className="batch-scope" aria-label="本次批次费用"><div className="section-heading wrap"><h3>{videos.length} 个完整视频 · {current.length} 段</h3><span className="muted">批次 {batchKey.slice(0,8)}</span></div>
         {!!submitted.length && <div className="batch-progress" role="status"><strong>平台已生成 {submitted.filter(platformDone).length}/{submitted.length} 段 · 本地已下载 {submitted.filter(localDone).length}/{submitted.length} 段 · 完整视频 {videos.filter(parts=>parts.some(r=>r.complete_ready)).length}/{videos.length} 条</strong><p>{submitted.some(r=>r.phase==='attention')?'存在失败、取消或待处理任务，请查看下方原因。':current.some(r=>r.phase==='retry_wait')?'连接暂时中断，后台会自动重试，无需手动刷新。':submitted.every(r=>r.complete_ready)?'本批完整原片已就绪，可在下方播放或前往原片库。':'后台自动同步平台状态、下载并合并原片，切换页面不影响处理。'}</p>{onOpenRaw && submitted.some(r=>r.complete_ready) && <Button variant="outline" onClick={onOpenRaw}>前往原片库</Button>}</div>}
@@ -209,7 +215,13 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
       </section>
       {jobsError && <p className="notice error" role="alert">任务状态读取失败：{jobsError}。刷新成功前不可提交。</p>}
       {videos.map(parts=><VideoCard key={parts[0].batch_id || parts[0].id} parts={parts} pending={pending} onOpenRaw={onOpenRaw} onRetry={(id:string)=>run(async()=>{await api('workbench_video_refresh',id);})} onReview={(id:string)=>run(async()=>{await api('workbench_video_review',id);})} onEdit={parts[0].scene_sheet_id ? undefined : edit} onRemove={(id:string)=>run(async()=>{await api('workbench_video_draft',id,'remove');})}/>)}
-    </> : !form ? <div className="notice">{presetError?`生成配置加载失败：${presetError}`:'正在读取生成配置…'}{presetError && <Button onClick={loadPreset}>重试生成配置</Button>}<Button variant="outline" onClick={toggleWan}>使用万相 3.0 文生视频</Button></div>
+    </> : <>
+      <section className="batch-scope"><h3>批量双人视频请先在『双人场景制作』勾选制作单后送入队列</h3>
+        <Button onClick={onOpenScenes}>前往双人场景制作</Button></section>
+      <details className="legacy-generation" open={legacyOpen} onToggle={e => setLegacyOpen(e.currentTarget.open)}>
+        <summary>旧版模式与独立文生视频（备用）</summary>
+        {legacyOpen && <><label className="source-select">生成方式<select aria-label="生成方式" disabled={adding || pending} value={isWan?'wan':'group'} onChange={toggleWan}><option value="group">图片组参考视频 · H3 / 即梦</option><option value="wan">文生视频 · 万相 3.0</option></select></label>
+        {!form ? <div className="notice">{presetError?`生成配置加载失败：${presetError}`:'正在读取生成配置…'}{presetError && <Button onClick={loadPreset}>重试生成配置</Button>}<Button variant="outline" onClick={toggleWan}>使用万相 3.0 文生视频</Button></div>
     : isWan ? <Card><CardContent><h3>万相 3.0 文生视频</h3>
       <label>画面描述<Textarea aria-label="万相提示词" rows={6} maxLength={20000} disabled={pending} value={form.common_prompt} onChange={e=>update({common_prompt:e.target.value})} placeholder="描述主体、动作、场景和镜头"/></label>
       <div className="video-parameters">
@@ -243,7 +255,8 @@ export function VideoStudio({initialProjectId,initialGroupIds,onOpenTasks,onOpen
         {modelError && <p className="notice">即梦模型目录暂不可用：{modelError}<Button variant="outline" onClick={loadModels}>重试读取</Button></p>}
         <div className="studio-action"><Button disabled={adding || sourcesLoading || !!sourceError || !selection.length || !capability || !form.common_prompt.trim() || (locked && !speech(form.common_prompt).trim())} onClick={()=>{setError('');void createBatch(selection,form,voiceSource);}}>{adding?'正在准备本批…':'准备并查看费用'}</Button><p className="muted">先核对图片检查记录，缺少有效记录时由 Agent 看图、清理并复查；准备完成后再确认精确费用。</p></div>
       </CardContent></Card>
-    </>}
+    </>}</>}
+      </details></>}
     <Dialog open={!!approval} onOpenChange={v=>{if(!v && !pending)setApproval(null);}}><DialogContent className="studio-confirm bounded-dialog"><DialogHeader><DialogTitle>确认本次生成 · {videos.length} 个完整视频</DialogTitle><DialogDescription>仅提交批次 {batchKey?.slice(0,8)}。{wanBatch && !wanScene?'请核对提示词、视频参数与费用。':'请核对实际图片、台词、音色与费用。'}</DialogDescription></DialogHeader><div className="dialog-scroll">
       {videos.map(parts=><VideoCard key={parts[0].batch_id || parts[0].id} parts={parts}/>)}
       {approvalTotals.map(t=><p key={t.provider}><strong>{providerName(t.provider)}：合计 {fee(t.provider,t.total)}</strong>{t.provider==='wan'?' · 按目录价估算，实际费用以千问账单为准':`上限 · 可用 ${t.balance}`}</p>)}

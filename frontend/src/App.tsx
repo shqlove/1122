@@ -1,3 +1,4 @@
+import { mainMedia, sceneMedia, SceneOptions, mediaScopeMatches, HistoryToggle } from "./HistoryScope";
 import { useState, useEffect, useRef, createContext, useContext } from "react";
 import brandLogo from "../../dialogue_tool/ui/brand/logo.png?inline";
 import {
@@ -80,7 +81,7 @@ function Poster({ item }: any) {
   return (
     <span ref={ref} className="poster">
       {url ? (
-        <img src={url} alt={item.model===wanModel ? (item.scene_sheet_id ? item.project_name + '画面' : '万相文生视频画面') : item.label || `第 ${item.group_number} 组视频画面`} />
+        <img src={url} alt={mediaTitle(item) + "画面"} />
       ) : (
         <Film size={38} />
       )}
@@ -251,6 +252,32 @@ export default function App() {
     [sourceTarget, setSourceTarget] = useState<any>(null),
     [overview, setOverview] = useState<any>({tab: "groups", project: "all", search: "", filter: "all", picked: [], videos: [], limit: 24}),
     [ready, setReady] = useState(backendReady());
+  const [history, setHistory] = useState(false);
+  const [legacyNav, setLegacyNav] = useState<boolean | null>(() => {
+    try { return localStorage.getItem("workbench-show-legacy-nav") === "true"; } catch { return null; }
+  });
+  useEffect(() => {
+    if (!ready || legacyNav !== null) return;
+    let active = true;
+    api("workbench_legacy_nav").then(value => { if (active) setLegacyNav(value); })
+      .catch(e => { if (active) setNotice(String(e)); });
+    return () => { active = false; };
+  }, [ready, legacyNav]);
+  async function toggleLegacyNav(value: boolean) {
+    try { localStorage.setItem("workbench-show-legacy-nav", String(value)); }
+    catch {
+      const saved = await act(() => api("workbench_legacy_nav", value));
+      if (saved !== value) return;
+    }
+    setLegacyNav(value);
+  }
+  function toggleHistory(value: boolean) {
+    setHistory(value);
+    setOverview((v: any) => ({...v, videos: [], project: "all", filter: "all", limit: 24}));
+    setPostIds([]);
+  }
+  const legacyPage = legacyPages.some(([id]) => id === page);
+  useEffect(() => { if (!legacyPage) setPanel(false); }, [legacyPage]);
   const p = state.project;
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -334,10 +361,12 @@ export default function App() {
     .map((g: any) => g.id);
   const busy = working || !!state.busy;
   const goPost = (ids: string[]) => {
+    if (page === "overview" && lib.items.some((v: any) => ids.includes(v.id) && !mainMedia(v))) setHistory(true);
     setPostIds(ids);
     setPage("post");
   };
   const value = {
+    history, toggleHistory, legacyNav, toggleLegacyNav,
     state,
     p,
     lib,
@@ -374,7 +403,7 @@ export default function App() {
     ? lib.items.find((item: any) => item.id === media.id)?.publication ?? media.publication
     : undefined;
   function openRaw() {
-    setOverview((v: any) => ({...v, tab: "videos", filter: "all", limit: 24}));
+    setOverview((v: any) => ({...v, tab: "videos", videos: [], project: "all", filter: "all", limit: 24}));
     setPage("raw");
   }
   function navButton([id, label, Icon]: typeof pages[number]) {
@@ -407,10 +436,10 @@ export default function App() {
           <div className="nav-label">创作空间</div>
           <nav>
             {mainPages.map(navButton)}
-            <details className="legacy-nav">
+            {legacyNav && <details className="legacy-nav">
               <summary>旧版剧集拆解（备用）</summary>
               {legacyPages.map(navButton)}
-            </details>
+            </details>}
           </nav>
           <div className="sidebar-bottom">
             <div className="local-card">
@@ -434,7 +463,7 @@ export default function App() {
               <strong>{name}</strong>
             </div>
             <div className="top-actions">
-              {["skills","scenes"].includes(page) ? null : ["overview", "raw", "generate", "tasks", "post", "library"].includes(page) ? <Badge variant="secondary">{page === "generate" ? "独立视频任务" : page === "tasks" ? "全部项目 · 提交记录" : "全部项目 · 素材总览"}</Badge> : <Select
+              {legacyPage && page !== "overview" && <Select
                 aria-label="当前项目"
                 value={p?.id || ""}
                 disabled={working || state.navigation_busy}
@@ -451,13 +480,13 @@ export default function App() {
                   </option>
                 ))}
               </Select>}
-              <Button
+              {legacyPage && <Button
                 variant={panel ? "secondary" : "outline"}
                 onClick={() => setPanel(!panel)}
               >
                 <Sparkles size={16} />
                 创作助手
-              </Button>
+              </Button>}
             </div>
           </header>
           <div className="body-row">
@@ -486,7 +515,7 @@ export default function App() {
                       post: "为原片添加字幕、空间效果和背景音乐。",
                       library: "所有交付版本，在这里预览、核对和验收。",
                       skills: "运行已接入工作台的技能，查看每次执行结果。",
-                      settings: "管理本机连接、共享音色与后期配置。",
+                      settings: "管理万相连接、后期流程与本机运行环境。",
                     }[page]
                   }
                 </p>
@@ -521,9 +550,9 @@ export default function App() {
               ) : page === "groups" ? (
                 <Groups />
               ) : page === "generate" ? (
-                <VideoStudio initialProjectId={p?.id} initialGroupIds={selected} onOpenTasks={() => setPage('tasks')} onOpenRaw={openRaw} />
+                <VideoStudio history={history} toggleHistory={toggleHistory} onOpenScenes={() => setPage("scenes")} initialProjectId={p?.id} initialGroupIds={selected} onOpenTasks={() => setPage('tasks')} onOpenRaw={openRaw} />
               ) : page === "tasks" ? (
-                <MyTasks onGenerate={() => {selectVideoSources([]); setPage('generate');}} onResume={(id:string) => {resumeVideoBatch(id); setPage('generate');}} onEdit={(draft:any) => {editVideoDraft(draft); setPage('generate');}} />
+                <MyTasks history={history} toggleHistory={toggleHistory} onGenerate={() => {selectVideoSources([]); setPage('generate');}} onResume={(id:string) => {resumeVideoBatch(id); setPage('generate');}} onEdit={(draft:any) => {editVideoDraft(draft); setPage('generate');}} />
               ) : page === "post" ? (
                 <Post />
               ) : page === "library" ? (
@@ -534,7 +563,7 @@ export default function App() {
                 <SettingsPage />
               )}
             </main>
-            <AgentPanel hidden={!panel} />
+            <AgentPanel hidden={!legacyPage || !panel} />
           </div>
           <footer className="footer">
             <span>
@@ -547,7 +576,7 @@ export default function App() {
       </div>
       {media && (
         <Modal
-          title={media.model===wanModel ? (media.scene_sheet_id ? media.project_name : "万相文生视频") : `第 ${media.group_number} 组 · ${media.kind === "post" ? "后期成片" : "生成视频"}`}
+          title={mediaTitle(media)}
           description={media.project_name}
           wide
           onClose={() => setMedia(null)}
@@ -643,11 +672,10 @@ function WinkBatch({ ids }: { ids: string[] }) {
 
 function Overview() {
   const [qcId, setQcId] = useState("");
-  const { page, lib, overview: view, setOverview, goSource, goPost, setPostIds, setPage, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
+  const { history, toggleHistory, page, lib, overview: view, setOverview, goSource, goPost, setPostIds, setPage, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
   const raw = page === "raw";
-  const [latestOnly, setLatestOnly] = useState(true);
+  const [latestOnly, setLatestOnly] = useState(!history);
   const sceneProjects = raw ? lib.scene_projects || [] : [];
-  const batchNames = [...new Set<string>(sceneProjects.map((s:any)=>s.batch_name).filter(Boolean))];
   const addToPost = (id: string, navigate: boolean) => {
     setPostIds((old: string[]) => [...new Set([...old, id])]);
     if (navigate) setPage("post");
@@ -661,17 +689,15 @@ function Overview() {
     ...values, limit: values.limit || 24}));
   const allGroups = lib.groups || [];
   const groups = allGroups.filter((g:any)=>view.filter==="trash" ? g.trashed : !g.trashed);
-  const videos = lib.items.filter((v: any) => ["generation", ...bridgeKinds].includes(v.kind) && ["downloaded", "completed"].includes(v.status) && (view.filter==="trash"?v.trashed:!v.trashed));
-  const matches = (v: any) => (view.project === "all" || v.project_id === view.project ||
-    sceneProjects.some((s:any)=>(s.id===v.project_id || s.id==="scene-"+v.qc_scene_sheet_id) &&
-      (view.project===s.id || view.project==="batch:"+s.batch_name))) &&
+  const videos = lib.items.filter((v: any) => (!raw || history || mainMedia(v)) && ["generation", ...bridgeKinds].includes(v.kind) && ((raw && history) || ["downloaded", "completed"].includes(v.status)) && (view.filter==="trash"?v.trashed:!v.trashed));
+  const matches = (v: any) => mediaScopeMatches(v, view.project, sceneProjects) &&
     `${v.project_name} ${v.group_number} ${v.person_a || ""} ${v.person_b || ""} ${v.submit_id || ""}`.toLowerCase().includes(view.search.trim().toLowerCase());
   const filteredGroups = groups.filter((g: any) => matches(g) && (view.filter === "all" || view.filter === "trash" ||
     (view.filter === "ready" && !g.needs_review && g.clean_reviewed) ||
     (view.filter === "generated" && g.generated > 0) || (view.filter === "unmade" && !g.generated) ||
     (view.filter === "review" && g.needs_review) || (view.filter === "clean" && g.clean_reviewed)));
   const filteredVideos = videos.filter((v: any) => (!raw || !latestOnly || view.filter === "trash" || (v.is_latest_version ?? !v.has_children)) &&
-    (view.filter === "single" || view.filter === "trash" || !v.assembly_id) && matches(v) && (view.filter === "all" || view.filter === "trash" ||
+    (view.filter === "single" || view.filter === "trash" || (raw && history && !latestOnly) || !v.assembly_id) && matches(v) && (view.filter === "all" || view.filter === "trash" ||
     (raw && (v.ai_triage === view.filter || (v.qc_status || "pending") === view.filter || v.kind === view.filter ||
       (view.filter === "wan" && v.model === wanModel))) ||
     (view.filter === "single" && v.kind === "generation") || (view.filter === "assembly" && v.kind === "assembly") ||
@@ -707,17 +733,17 @@ function Overview() {
       <Button variant="outline" disabled={busy} onClick={() => act(() => refresh(true))}><RefreshCw size={15} />刷新总览</Button>
     </div>
     <div className="toolbar overview-filters">
+      {raw && <HistoryToggle checked={history} onChange={v => {toggleHistory(v); setLatestOnly(!v);}}/>}
       <Input aria-label="搜索全部素材" placeholder="搜索集数、人物、组号或任务编号" value={view.search} onChange={e => change({search: e.target.value})} />
       <Select aria-label="素材项目筛选" value={view.project} onChange={(e: any) => change({project: e.target.value})}>
-        <option value="all">全部项目</option>{lib.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        {sceneProjects.map((s:any)=><option key={s.id} value={s.id}>{s.name}</option>)}
-        {batchNames.map(n=><option key={n} value={"batch:"+n}>批次 · {n}</option>)}
+        <option value="all">全部项目</option>{(!raw || history) && lib.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        <SceneOptions scenes={sceneProjects}/>
       </Select>
       <Select aria-label="素材状态筛选" value={view.filter} onChange={(e: any) => change({filter: e.target.value, ...((e.target.value==="trash")!==(view.filter==="trash")?{picked:[],videos:[]}: {})})}>
         <option value="all">全部状态</option><option value="trash">回收站</option>
         {raw && Object.entries({pending:"待质检",...triageNames,approved:"质检已通过",repair:"已修音",upscale:"高清 / 2K 超清",wan:"万相 3.0"}).map(([key,label])=><option key={key} value={key}>{label}</option>)}
         {view.tab === "groups" ? <><option value="ready">可生成</option><option value="generated">已生成过视频</option><option value="unmade">尚未生成</option><option value="review">人物待确认</option><option value="clean">清理检查已通过</option></> :
-          <><option value="single">分段 / 单条原片</option><option value="assembly">完整拼接视频</option><option value="ir_on">Context-IR 开启</option><option value="ir_off">Context-IR 关闭</option></>}
+          <><option value="single">分段 / 单条原片</option><option value="assembly">完整拼接视频</option>{(!raw || history) && <><option value="ir_on">Context-IR 开启</option><option value="ir_off">Context-IR 关闭</option></>}</>}
       </Select>
     </div>
     {view.tab === "groups" ? <>
@@ -780,7 +806,7 @@ function Overview() {
     {qcId && <Modal wide title="逐句质检 / 救片与高清" description="复核当前视频的台词、声音、口型和拼接点。" onClose={() => setQcId("")}>
       <SceneQcPanel key={qcId} targetId={qcId} items={lib.items} refresh={refresh} openVersion={setQcId} addToPost={addToPost}/>
     </Modal>}
-    {detail && <Modal title={detail.model===wanModel ? detail.project_name : `${detail.project_name} · ${detail.label || `第${detail.group_number}组`}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
+    {detail && <Modal title={mainMedia(detail) || !detail.group_number ? detail.project_name : `${detail.project_name} · ${mediaTitle(detail)}`} description="查看该版本实际提交的记录；历史素材缺失时会明确提示。" onClose={() => setDetail(null)} wide>
       <p>{detail.model} · {detail.duration} 秒 · {detail.resolution}{detail.model!==wanModel && ` · Context-IR ${detail.context_ir === true ? "开启" : detail.context_ir === false ? "关闭" : "未记录"}`}</p>
       {(detail.parts || [detail]).map((part: any, i: number) => <div key={i} className="submission-inputs">
         {detail.parts && <h3>第 {part.index} 段</h3>}
@@ -1838,6 +1864,12 @@ function Generate() {
   );
 }
 
+function mediaTitle(v: any) {
+  if (sceneMedia(v)) return v.label || v.project_name;
+  if (v.model === wanModel) return "万相文生视频";
+  return v.label || (v.group_number > 0 ? `第 ${String(v.group_number).padStart(2, "0")} 组` : v.project_name || "视频");
+}
+
 function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, raw = false, sourceLinks = false }: any) {
   const { play, act, goSource, lib } = useApp();
   if (!items.length)
@@ -1890,13 +1922,14 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
                     }
                   />
                 )}
-                <strong>{v.model===wanModel ? (v.scene_sheet_id ? v.project_name : "万相文生视频") : v.label || `第 ${String(v.group_number).padStart(2, "0")} 组`}</strong>
+                <strong>{mediaTitle(v)}</strong>
               </label>
               <Status value={["retry_wait","downloading","assembling"].includes(v.queue_phase)?v.queue_phase:v.tracking?.stale?"stale":v.status} accepted={v.accepted} />
             </div>
             <p className="clamp" title={v.project_name}>
               {v.project_name}
             </p>
+            {!v.available && <small className="muted">本地暂无可播放文件</small>}
             {final && v.path && <small className="block break-all" title={v.path}>{v.path.split(/[\\/]/).pop()}</small>}
             {final && v.publication && <PublicationDestination publication={v.publication} />}
             {raw && <div className="row wrap"><Badge variant="secondary">{v.qc_status==="approved"?"质检已通过":v.qc_status==="needs_work"?"质检需处理":"待质检"}</Badge>
@@ -1904,7 +1937,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             <small>
               {v.kind === "post"
                 ? v.profile
-                : [v.resolution, v.ratio, v.model!==wanModel && `Context-IR ${v.context_ir === true ? "开" : v.context_ir === false ? "关" : "未记录"}`].filter(Boolean).join(" · ")}
+                : [v.resolution, v.ratio, !mainMedia(v) && `Context-IR ${v.context_ir === true ? "开" : v.context_ir === false ? "关" : "未记录"}`].filter(Boolean).join(" · ")}
             </small>
             <div className="record-meta">
               {v.kind !== "post"
@@ -1928,7 +1961,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             {v.review_note && <p className="review-note">{v.review_note}</p>}
             {onQc && v.available && !v.trashed && <Button variant="outline" size="sm" onClick={() => onQc(v.id)}>逐句质检 / 救片与高清</Button>}
             {sourceLinks && ["generation","assembly"].includes(v.kind) && <div className="row wrap">
-              {v.project_id !== "wan-text" && lib.projects.some((p: any) => p.id === v.project_id) &&
+              {!sceneMedia(v) && v.group_number > 0 && v.project_id !== "wan-text" && lib.projects.some((p: any) => p.id === v.project_id) &&
                 <Button variant="outline" size="sm" onClick={() => goSource(v, "generate")}>来源项目</Button>}
               <Button variant="outline" size="sm" onClick={() => onDetails(v)}>提示词与素材</Button>
             </div>}
@@ -2003,7 +2036,7 @@ function postVersion(v: any) {
 }
 
 function Post() {
-  const { lib, postIds, setPostIds, act, working } = useApp();
+  const { history, toggleHistory, lib, postIds, setPostIds, act, working } = useApp();
   const [scope, setScope] = useState("all"),
     [filter, setFilter] = useState(postIds.length ? "all" : "pending2k"),
     [search, setSearch] = useState(""),
@@ -2018,8 +2051,13 @@ function Post() {
       .catch(e => setSettingsError(String(e)));
   };
   useEffect(loadSettings, []);
-  const candidates = lib.items.filter(postEligible);
-  const projects = new Map<string, string>(candidates.map((v: any) => [v.project_id, v.project_name]));
+  const candidates = lib.items.filter((v: any) => postEligible(v) && (history || mainMedia(v)));
+  const scenes = lib.scene_projects || [];
+  const projects = new Map<string, string>();
+  if (history) for (const p of lib.projects) projects.set(p.id, p.name);
+  for (const v of candidates)
+    if (v.project_id && (history || v.project_id.startsWith("scene-")) && !scenes.some((s: any) => s.id === v.project_id))
+      projects.set(v.project_id, v.project_name);
   const byId = new Map<string, any>(lib.items.map((v: any) => [v.id, v]));
   const rawKeys = new Set(candidates.filter((v: any) => v.kind !== "post")
     .flatMap((v: any) => [v.id, v.archive_path, v.path].filter(Boolean)));
@@ -2036,7 +2074,7 @@ function Post() {
     postBySource.get(v.id) || postBySource.get(v.archive_path) || postBySource.get(v.path);
   const items = candidates.filter((v: any) => {
     const source = byId.get(v.source_id) || v;
-    if ((!showParts && (source.assembly_id || source.segment?.count > 1)) || (scope !== "all" && v.project_id !== scope)) return false;
+    if ((!showParts && (source.assembly_id || source.segment?.count > 1)) || !mediaScopeMatches(v, scope, scenes)) return false;
     if (filter.includes("2k") && (v.source_kind || source.kind) !== "upscale") return false;
     if (filter === "2k" && !is2K(v)) return false;
     if (filter === "pending2k" && dimensions(v).short < 720) return false;
@@ -2093,6 +2131,7 @@ function Post() {
         <h2>选择本次后期范围</h2>
       </div>
       <div className="toolbar wrap">
+        <HistoryToggle checked={history} onChange={v => {toggleHistory(v); setScope("all");}}/>
         <Input aria-label="搜索后期视频" placeholder="搜索片名、版本或文件名" value={search} onChange={e => {setSearch(e.target.value); setPostIds([]);}} />
         <Select aria-label="后期版本筛选" value={filter} onChange={(e: any) => {setFilter(e.target.value); setPostIds([]);}}>
           <option value="pending2k">待后期 · 高清与超清衍生版（推荐）</option>
@@ -2103,6 +2142,7 @@ function Post() {
         <Select aria-label="后期项目筛选" value={scope} onChange={(e: any) => {setScope(e.target.value); setPostIds([]);}}>
           <option value="all">全部项目与制作单</option>
           {Array.from(projects, ([id, name]) => <option key={id} value={id}>{name}</option>)}
+          <SceneOptions scenes={scenes}/>
         </Select>
         <label className="check-label"><input type="checkbox" checked={showParts} onChange={e => {setShowParts(e.target.checked); setPostIds([]);}} />显示分段原片</label>
       </div>
@@ -2120,7 +2160,7 @@ function Post() {
             <label className="check-label">
               <input type="checkbox" checked={selected.includes(v.id)} onChange={e =>
                 setPostIds(e.target.checked ? [...selected, v.id] : selected.filter((id: string) => id !== v.id))} />
-              <span>{v.project_name}{v.group_number > 0 && <small>第 {v.group_number} 组</small>}</span>
+              <span>{v.project_name}{!sceneMedia(v) && v.group_number > 0 && <small>第 {v.group_number} 组</small>}</span>
             </label>
             <div>{postVersion(v)}{v.kind === "post" && <small>{v.profile}</small>}</div>
             <div>{v.width && v.height ? `${v.width}×${v.height}` : v.resolution || "未知尺寸"}<small>{v.duration ? `${Number(v.duration).toFixed(1)} 秒` : "未知时长"}</small></div>
@@ -2261,24 +2301,28 @@ function SkillsPage({ connected }: { connected: boolean }) {
 }
 
 function LibraryPage() {
-  const { lib } = useApp();
+  const { lib, history, toggleHistory } = useApp();
   const [project, setProject] = useState("all");
+  const scenes = lib.scene_projects || [];
   const projectNames = new Map<string, string>();
-  for (const item of lib.items)
-    if (item.kind === "post" && item.project_id) projectNames.set(item.project_id, item.project_name || item.project_id);
-  for (const item of [...lib.projects, ...(lib.scene_projects || [])]) projectNames.set(item.id, item.name);
+  if (history) {
+    for (const item of lib.items)
+      if (item.kind === "post" && item.project_id && !scenes.some((s: any) => s.id === item.project_id))
+        projectNames.set(item.project_id, item.project_name || item.project_id);
+    for (const p of lib.projects) projectNames.set(p.id, p.name);
+  }
   const [phoneDialog, setPhoneDialog] = useState<{itemIds: string[], history: boolean} | null>(null);
   const [picked,setPicked] = useState<string[]>([]);
   const [filter, setFilter] = useState("all"),
     [search, setSearch] = useState("");
   const items = lib.items.filter(
     (v: any) =>
-      v.kind === "post" &&
-      v.available && (filter==="trash"?v.trashed:!v.trashed) &&
+      (history || mainMedia(v)) && v.kind === "post" &&
+      (history || v.available) && (filter==="trash"?v.trashed:!v.trashed) &&
       (filter === "all" || filter === "trash" ||
         (filter === "review" && !v.accepted) ||
         (filter === "accepted" && v.accepted)) &&
-      (project === "all" || project === v.project_id || (v.qc_scene_sheet_id && project === "scene-" + v.qc_scene_sheet_id)) &&
+      mediaScopeMatches(v, project, scenes) &&
       `${v.project_name} ${v.group_number} ${v.path || ""}`.toLowerCase().includes(search.trim().toLowerCase()),
   );
   const libraryById = new Map<string, DistributionMedia>(lib.items.map((item: DistributionMedia) => [item.id, item]));
@@ -2287,6 +2331,7 @@ function LibraryPage() {
   return (
     <>
       <div className="toolbar">
+        <HistoryToggle checked={history} onChange={v => {toggleHistory(v); setPicked([]); setProject("all");}}/>
         <div className="search">
           <Search size={17} />
           <Input
@@ -2302,6 +2347,7 @@ function LibraryPage() {
         </Select>
         <Select aria-label="成片项目或制作单筛选" value={project} onChange={(e: any) => {setProject(e.target.value); setPicked([]);}}>
           <option value="all">全部项目 / 制作单</option>
+          <SceneOptions scenes={scenes}/>
           {Array.from(projectNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
         </Select>
         <span>{items.length} 条成片</span>
@@ -2309,7 +2355,7 @@ function LibraryPage() {
       <p className="muted">
         已导出表示技术处理完成；检查对白、字幕和画面后，再标记验收。
       </p>
-      <div className="batch-toolbar"><Button variant="outline" onClick={()=>setPicked(items.map((v:any)=>v.id))}>选择筛选结果</Button><Button variant="ghost" onClick={()=>setPicked([])}>清空选择</Button><span>已选 {picked.length} 条</span></div>
+      <div className="batch-toolbar"><Button variant="outline" onClick={()=>setPicked(items.filter((v:any)=>v.available).map((v:any)=>v.id))}>选择筛选结果</Button><Button variant="ghost" onClick={()=>setPicked([])}>清空选择</Button><span>已选 {picked.length} 条</span></div>
       <BatchMediaActions ids={picked} clear={()=>setPicked([])} final trash={filter==='trash'}/>
       {filter !== "trash" && <div className="batch-toolbar">
         <Button disabled={!countForPhone} onClick={() => setPhoneDialog({itemIds: picked, history: false})}>
@@ -2327,7 +2373,8 @@ function LibraryPage() {
 }
 
 function SettingsPage() {
-  const { act, p, selected, busy } = useApp();
+  const { act, p, selected, busy, legacyNav, toggleLegacyNav } = useApp();
+  const [environment, setEnvironment] = useState<any>(null);
   const [post, setPost] = useState<any>(null),
     [connection, setConnection] = useState<any>(null),
     [key, setKey] = useState(""),
@@ -2371,6 +2418,38 @@ function SettingsPage() {
         <p className="muted">仅在本机检查密钥来源与格式。</p>
         {wanStatus && <p role="status">{wanStatus.source}{wanStatus.source !== "未配置" && (wanStatus.valid ? " · 格式正确" : " · 格式有误")}</p>}
       </CardContent></Card>
+      <Card>
+        <CardContent>
+          <h2>chuli 后期流程</h2>
+          {postError ? <div className="notice error" role="alert">后期配置加载失败：{postError}<Button variant="outline" onClick={loadPost}>重试后期配置</Button></div> : !post ? <p>正在读取后期配置…</p> : post.available ? (
+            <>
+              <Badge variant="secondary">{post.profile}</Badge>
+              <p>阿里云真实字幕 → 本地空间效果 → 统一 BGM → FFmpeg 合成并检查导出</p>
+              <p className="muted">背景音乐：{post.bgm}</p>
+              <p className="path">输出：{post.output_root}</p>
+            </>
+          ) : (
+            <p>尚未找到后期程序。</p>
+          )}
+        </CardContent>
+      </Card>
+      <Card>
+        <CardContent>
+          <h2>环境检查</h2>
+          <p className="muted">检查本机分析、修复与生成工具。</p>
+          <Button
+            variant="outline"
+            onClick={() =>
+              act(async () => setEnvironment(await api("check_environment")))
+            }
+          >
+            检查运行环境
+          </Button>
+          {environment && <p className="notice">{environment.message || JSON.stringify(environment)}</p>}
+        </CardContent>
+      </Card>
+      <details className="settings-legacy"><summary>旧版服务与历史工具（备用）</summary>
+        <label className="check-label"><input type="checkbox" disabled={busy} checked={!!legacyNav} onChange={e => toggleLegacyNav(e.target.checked)}/>显示左侧「旧版剧集拆解」菜单</label>
       <Card>
         <CardContent>
           <h2>生成服务</h2>
@@ -2439,7 +2518,8 @@ function SettingsPage() {
       </Card>
       <Card>
         <CardContent>
-          <h2>共享音色库</h2>
+          <h2>旧剧拆解共享音色库</h2>
+          <p className="notice">仅用于旧版剧集图片组，不用于双人场景制作；双人场景音色请在「双人场景制作」内直接导入。</p>
           {filesError && <div className="notice error" role="alert">音色库读取失败：{filesError}<Button variant="outline" onClick={loadFiles}>重试音色库</Button></div>}
           <p className="muted">
             音色可绑定到当前项目已选的 {selected.length} 组。
@@ -2471,35 +2551,7 @@ function SettingsPage() {
           ))}
         </CardContent>
       </Card>
-      <Card>
-        <CardContent>
-          <h2>chuli 后期流程</h2>
-          {postError ? <div className="notice error" role="alert">后期配置加载失败：{postError}<Button variant="outline" onClick={loadPost}>重试后期配置</Button></div> : !post ? <p>正在读取后期配置…</p> : post.available ? (
-            <>
-              <Badge variant="secondary">{post.profile}</Badge>
-              <p>阿里云真实字幕 → 本地空间效果 → 统一 BGM → FFmpeg 合成并检查导出</p>
-              <p className="muted">背景音乐：{post.bgm}</p>
-              <p className="path">输出：{post.output_root}</p>
-            </>
-          ) : (
-            <p>尚未找到后期程序。</p>
-          )}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardContent>
-          <h2>环境检查</h2>
-          <p className="muted">检查本机分析、修复与生成工具。</p>
-          <Button
-            variant="outline"
-            onClick={() =>
-              act(async () => setConnection(await api("check_environment")))
-            }
-          >
-            检查运行环境
-          </Button>
-        </CardContent>
-      </Card>
+      </details>
     </div>
   );
 }
