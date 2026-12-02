@@ -700,7 +700,7 @@ class VideoQueue:
                 'platform_complete': task.get('status') in ('completed', 'downloaded'),
                 'complete_ready': complete_ready, 'complete_output': complete_output if complete_ready else None,
                 'complete_id': complete_id if complete_ready else None, 'output': task.get('output'),
-                'archive_path': task.get('archive_output'),
+                'archive_path': task.get('archive_output'), 'sha256': task.get('sha256') or task.get('archive_sha256'),
                 'task_error': task.get('submit_error') or task.get('error') or task.get('download_error') or task.get('query_error'),
                 'busy': p['id'] in self.active,
                 'references': previews})
@@ -732,7 +732,7 @@ class VideoQueue:
         for row in self.rows():
             items.append({'id':'video-job:'+row['id'], 'kind':'generation', 'project_id':row['source_project_id'],
                 'project_name':row['source_project_name'], 'group_id':row['source_group_id'], 'group_number':row['group_number'],
-                'status':'canceled' if row['phase']=='canceled' else row['task_status'] or row['phase'], 'path':row['output'], 'archive_path':row['archive_path'],
+                'status':'canceled' if row['phase']=='canceled' else row['task_status'] or row['phase'], 'path':row['output'], 'archive_path':row['archive_path'], 'sha256':row.get('sha256'),
                 'available':bool(row['output'] and Path(row['output']).is_file()),
                 'duration':row['duration'], 'model':row['model'], 'resolution':row['resolution'], 'ratio':row['ratio'],
                 'created_at':row['created_at'], 'submit_id':row['submit_id'], 'task_id':row['task_id'],

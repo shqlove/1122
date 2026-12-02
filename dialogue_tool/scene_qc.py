@@ -111,6 +111,20 @@ class SceneQC:
             record = {'target_id': target['id'], 'sha256': target['sha256'], 'revision': 0,
                       'scene_sheet_id': target.get('scene_sheet_id'), 'status': 'pending', 'lines': [],
                       **dict.fromkeys(DIMENSIONS, 'pending')}
+            if target.get('parent_id') and target.get('parent_sha256'):
+                parent = {'id': target['parent_id'], 'sha256': target['parent_sha256']}
+                # An intermediate repair may itself have an inherited, unsaved ledger.
+                if not self._record_path(parent).exists() and parent['id'].startswith(('repair:', 'upscale:')):
+                    parent = next((item for item in library_versions(self.root)
+                                   if item['id'] == parent['id'] and item['sha256'] == parent['sha256']), parent)
+                inherited = self.record(parent)
+                record['scene_sheet_id'] = inherited.get('scene_sheet_id') or record['scene_sheet_id']
+                record['lines'] = inherited['lines']
+                if target.get('kind') == 'repair' and target.get('start') is not None and target.get('end') is not None:
+                    for row in record['lines']:
+                        if row['start'] < target['end'] and target['start'] < row['end']:
+                            row['status'] = 'attention'
+                            row['reason'] = '；'.join(filter(None, [row['reason'], '已修音，待复听确认']))
         if record.get('asr'):
             record['diff'] = text_diff(record['lines'], record['asr']['text'])
         return record
@@ -245,7 +259,7 @@ class SceneQC:
         if file_digest(Path(target['path'])) != target['sha256']:
             raise ValueError('父视频已变化，停止登记')
         meta = {k: target.get(k) for k in ('project_id', 'project_name', 'group_id', 'group_ids', 'group_number',
-                                            'segment', 'scene_sheet_id', 'sheet_revision')}
+                                            'segment', 'scene_sheet_id', 'sheet_revision', 'model')}
         meta['scene_sheet_id'] = self.record(target).get('scene_sheet_id')
         prefix = target.get('label') or ('完整拼接' if target['kind'] == 'assembly' else '分段原片')
         return self._register(key, {**meta, **media_info(path, self.config), **details, 'path': str(path),

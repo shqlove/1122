@@ -313,11 +313,11 @@ def test_assembly_post_archives_verified_source_only(wb, monkeypatch):
     selected = request['items'][0]
     assert selected['item_id'] == key and selected['source_sha256'] == checksum
     assert Path(selected['source']).read_bytes() == assembled.read_bytes()
-    assert Path(selected['source']).name.startswith('第00组_优云智算H3_完整拼接_')
+    assert Path(selected['source']).name == f"第00组_优云智算H3_{p['name']}_assembly_{checksum[:12]}.mp4"
     assert assembled.is_file()
     manifest_path = root / 'batches' / 'assembly-post' / 'manifest.json'
     save_json(manifest_path, {'id': 'assembly-post', 'batch': str(Path(selected['source']).parent), 'profile': {}, 'jobs': [
-        {'id': 'joined-post', 'source': selected['source'], 'sourceSha256': checksum, 'status': 'complete'}]})
+        {'id': 'joined-post', 'source': str(root / '工作台拼接原片' / p['id'] / f'第00组_优云智算H3_完整拼接_{checksum[:16]}.mp4'), 'sourceSha256': checksum, 'status': 'complete'}]})
     rendered = next(i for i in api.workbench_library()['items'] if i.get('job_id') == 'joined-post')
     assert rendered['project_name'] == p['name'] and rendered['label'] == '完整拼接 · 后期'
 
@@ -614,3 +614,28 @@ def test_legacy_recycle_mark_migrates_on_startup(wb):
         assert legacy not in records and records['media:' + item['id']] == {'at': 123}
     finally:
         restarted.close()
+
+
+@pytest.mark.parametrize('archive', [False, True])
+def test_wan_post_bridge_preserves_title_channel_and_source(wb, monkeypatch, archive):
+    api, project, root, source, _ = wb
+    project['name'] = '换牌桌/后期_试听:校准_最终_v2'
+    project['generation']['model'] = 'wan3.0-video'
+    task = project['generation']['tasks']['g1']
+    task.update(archive_output=str(source) if archive else None, sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+    api._service.projects.save(project)
+    monkeypatch.setattr('dialogue_tool.workbench.subprocess.Popen', lambda *a, **k: None)
+    original = next(row for row in api.workbench_library()['items'] if row['kind'] == 'generation')
+    # Previously registered derived versions had no model; resolve through both ancestors.
+    repair = {**original, 'id': 'repair:test', 'kind': 'repair', 'parent_id': original['id'], 'model': None}
+    upscale = {**repair, 'id': 'upscale:test', 'kind': 'upscale', 'parent_id': repair['id']}
+    monkeypatch.setattr('dialogue_tool.scene_qc.library_versions', lambda root: [repair, upscale])
+    state = api.workbench_start_post([row['id'] for row in (original, repair, upscale)], False)
+    request = read_json(root / 'workbench-runs' / state['id'] / 'request.json')
+    for entry, kind in zip(request['items'], ['generation', 'repair', 'upscale'], strict=True):
+        path = Path(entry['source'])
+        assert path.parent.name.startswith('换牌桌') and '换牌桌' in path.name
+        assert path.name.startswith('第01组_万相3.0_') and f'_{kind}_' in path.name
+        assert not any(word in str(path.relative_to(source.parents[1])) for word in ('优云智算H3', '后期', '校准', '最终', '试听', '_v2'))
+        assert path.read_bytes() == source.read_bytes()
+    assert request['recognize'] is False

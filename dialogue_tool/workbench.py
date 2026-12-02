@@ -23,6 +23,27 @@ _post_launch_lock = threading.RLock()
 BRIDGE_KINDS = ('assembly', 'external', 'repair', 'upscale')
 
 
+def bridge_channel(item, by_id):
+    from .compshare import channel_for
+    while not item.get('model') and item.get('parent_id') in by_id:
+        item = by_id[item['parent_id']]
+    if item.get('model'):
+        return {'wan': '万相3.0', 'compshare': '优云智算H3', 'dreamina': '即梦'}[channel_for(item['model'])]
+    return '外部原片'
+
+
+def bridge_path(root, item, channel, checksum):
+    from .video_archive import clean_name
+    title = clean_name(item.get('project_name') or '未命名')
+    title = re.sub(r'后期|试听|校准|最终|(?:^|_)v2', '-', title, flags=re.I)
+    if re.match(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\.', title, re.I):
+        title = '_' + title
+    short_id = hashlib.sha256(item['project_id'].encode()).hexdigest()[:10]
+    folder = root / '工作台原片' / f'{title}_{short_id}'
+    number = item.get('group_number') or 0
+    return folder / f"第{number:02d}组_{channel}_{title}_{item['kind']}_{checksum[:12]}.mp4"
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
@@ -259,7 +280,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                             'duration': params.get('duration'), 'resolution': params.get('resolution'),
                             'ratio': params.get('ratio'), 'context_ir': params.get('use_context_ir'),
                             'submit_id': task.get('submit_id'), 'task_id': task.get('task_id'), 'path': task.get('output'),
-                            'archive_path': task.get('archive_output'), 'error': task.get('error') or task.get('download_error') or task.get('query_error') or task.get('submit_error'),
+                            'archive_path': task.get('archive_output'), 'sha256': task.get('sha256') or task.get('archive_sha256'),
+                            'error': task.get('error') or task.get('download_error') or task.get('query_error') or task.get('submit_error'),
                             'created_at': cfg.get('submitted_at', 0),
                             'prompt': task.get('request_snapshot', {}).get('bound_prompt') or task.get('prompt', ''),
                             'references': task.get('request_snapshot', {}).get('role_bindings', task.get('references', [])),
@@ -323,13 +345,19 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     if project['id'] == item['project_id']:
                         project['generated'] += int(item['status'] == 'downloaded')
                         project['running'] += int(item['status'] in ('running', 'submitted', 'submission_unknown', 'submitting', 'tracking'))
-        from .scene_qc import library_versions
+        from .scene_qc import SceneQC, library_versions
         items.extend(library_versions(self._service.projects.root))
         review_path = self._service.projects.root / 'workbench-reviews.json'
         reviews = read_json(review_path) if review_path.exists() else {}
         assembly_sources = {i['sha256']: i for i in items if i['kind'] == 'assembly' and i.get('sha256')}
         source_ids = {item['id']: item for item in items}
+        qc = SceneQC(self._service.projects.root, self._service.config)
         for item in items:
+            item['qc_status'] = 'pending'
+            if item.get('sha256'):
+                ledger = qc._record_path(item)
+                if ledger.is_file():
+                    item['qc_status'] = read_json(ledger).get('status', 'pending')
             if item['kind'] in BRIDGE_KINDS and item.get('sha256'):
                 assembly_sources.setdefault(item['sha256'], item)
         from .publication_history import PublicationHistory
@@ -357,6 +385,10 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               int((re.search(r'第(\d+)组', Path(job['source']).name) or [None, '0'])[1]),
                               'group_ids': parent.get('group_ids') or linkage.get('group_ids'),
                               'source_id': parent.get('id'), 'source_path': job['source'],
+                              'source_kind': parent.get('kind'), 'qc_status': parent.get('qc_status'),
+                              'width': job.get('media', {}).get('width') or parent.get('width'),
+                              'height': job.get('media', {}).get('height') or parent.get('height'),
+                              'resolution': parent.get('resolution'),
                               'source_sha256': job.get('sourceSha256'), 'output_sha256': job.get('outputSha256'),
                               'publication': publications.find(job.get('outputSha256'), job.get('sourceSha256')),
                               'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'),
@@ -547,10 +579,14 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         path = item.get('preview_path') or item['path']
         return {'url': self._media_server.register(path), 'path': item['path']}
 
-    def workbench_reveal(self, item_id):
-        path = Path(self._library_item(item_id).get('path') or '').resolve()
+    def workbench_reveal(self, item_id, prefer_preview=False):
+        item = self._library_item(item_id)
+        path = Path(item.get('path') or '').resolve()
         if not path.is_file():
             raise ValueError('文件不存在')
+        if prefer_preview and item['kind'] == 'repair':
+            from .audio_repair import make_preview
+            path = make_preview(path, self._service.config)
         if os.name == 'nt':
             subprocess.Popen(['explorer.exe', '/select,', str(path)])
         elif sys.platform == 'darwin':
@@ -621,15 +657,16 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                 if item.get('has_audio') is False:
                     raise ValueError('所选原片没有音轨，无法进入对白后期')
                 source = item.get('source_path') if item['kind'] == 'post' else item.get('archive_path')
-                if item['kind'] in BRIDGE_KINDS and item.get('available'):
+                wan_raw = item['kind'] == 'generation' and item.get('model') == 'wan3.0-video'
+                if (item['kind'] in BRIDGE_KINDS or wan_raw) and (item.get('available') or (wan_raw and source)):
                     from .video_archive import digest
                     import shutil
-                    original = Path(item['path'])
+                    original = Path(item['path'] if item.get('available') else source)
                     checksum = digest(original)
-                    if not item.get('sha256') or checksum != item['sha256']:
-                        raise ValueError('拼接视频已变化，请先重新核对')
-                    archive = allowed / '工作台拼接原片' / item['project_id'] / ('第00组_优云智算H3_完整拼接_' + checksum[:16] + '.mp4')
-                    if not archive.resolve().is_relative_to((allowed / '工作台拼接原片').resolve()) or not archive.resolve().is_relative_to(allowed):
+                    if checksum != item.get('sha256') and (not wan_raw or item.get('sha256')):
+                        raise ValueError('原片内容已变化，请先重新核对')
+                    archive = bridge_path(allowed, item, bridge_channel(item, known), checksum)
+                    if not archive.resolve().is_relative_to((allowed / '工作台原片').resolve()) or not archive.resolve().is_relative_to(allowed):
                         raise ValueError('原片归档目录无效')
                     archive.parent.mkdir(parents=True, exist_ok=True)
                     from .project_run import workflow_lock
@@ -652,7 +689,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     continue
                 sources.add(source)
                 from .video_archive import digest
-                requests.append({'source': source, 'source_sha256': digest(source), 'item_id': key, 'project_id': item.get('project_id'),
+                requests.append({'source': source, 'source_sha256': digest(source), 'item_id': key, 'project_name': item.get('project_name'),
+                                 'project_id': item.get('project_id'),
                                  'group_id': item.get('group_id'), 'group_ids': item.get('group_ids')})
             if caption_edit:
                 if len(item_ids) != 1 or not isinstance(caption_edit.get('text'), str) or len(caption_edit['text']) > 200000:

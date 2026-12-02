@@ -86,7 +86,9 @@ def test_verified_version_reaches_post_archive(qc_media, monkeypatch, kind):
     run = api.workbench_start_post([item['id']], False)
     request = read_json(api._post_run_root() / run['id'] / 'request.json')['items'][0]
     path = Path(request['source'])
-    assert path.parts[-3:] == ('工作台拼接原片', item['project_id'], '第00组_优云智算H3_完整拼接_' + item['sha256'][:16] + '.mp4')
+    assert path.parts[-3] == '工作台原片'
+    assert path.parent.name.startswith(item['project_name'] + '_')
+    assert path.name == f"第00组_外部原片_{item['project_name']}_{kind}_{item['sha256'][:12]}.mp4"
     assert file_digest(path) == request['source_sha256'] == item['sha256']
     assert request['item_id'] == item['id'] and path != Path(item['path'])
 
@@ -131,3 +133,57 @@ def test_missing_audio_original_can_be_reviewed_but_not_quoted_or_sent(qc_media,
         api.repair_audio_quote(silent['id'], 0, 1, '听我说', {'kind':'window','ref_start':0,'ref_end':2})
     with pytest.raises(ValueError, match='音轨'):
         api.workbench_start_post([silent['id']])
+
+
+def test_derived_ledgers_inherit_review_windows_independently(qc_media):
+    api, parent, make = qc_media
+    sheet = api.scene_save({'name': '换牌桌', 'revision': 0, 'shots': []})
+    saved = api.qc_state(parent['id'])['record']
+    lines = [dict(line_row(i, i + 1, '阿文', text), status='pass', reason='已核对')
+             for i, text in enumerate(('第一句', '第二句', '第三句'))]
+    saved = api.qc_save(parent['id'], dict(saved, scene_sheet_id=sheet['id'], lines=lines, status='approved'))
+    qc = api._qc()
+    repair = qc.derivative(parent, make('repair'), 'repair', 'r1', '局部修音', start=1, end=2)
+    child = api.qc_state(repair['id'])['record']
+    assert (child['target_id'], child['status'], child['revision'], child['scene_sheet_id']) == (
+        repair['id'], 'pending', 0, sheet['id'])
+    assert child['lines'] == [lines[0], dict(lines[1], status='attention', reason='已核对；已修音，待复听确认'), lines[2]]
+    upscale = api.register_upscaled_video(repair['id'], str(make('wink', size='192x128')))
+    inherited = api.qc_state(upscale['id'])['record']
+    assert inherited['lines'] == child['lines'] and inherited['scene_sheet_id'] == sheet['id']
+    api.qc_save(upscale['id'], inherited)
+    child['lines'][1]['reason'] = '复听通过'
+    api.qc_save(repair['id'], dict(child, status='approved'))
+    assert api.qc_state(parent['id'])['record'] == saved
+    assert api._library_item(repair['id'])['qc_status'] == 'approved'
+    assert api.qc_state(upscale['id'])['record']['lines'] == inherited['lines']
+
+
+def test_wink_reveal_generates_and_reuses_aac(qc_media, monkeypatch):
+    import subprocess
+    from dialogue_tool import audio_repair
+    from dialogue_tool.media import probe
+    api, parent, make = qc_media
+    path = make('repaired')
+    repair = api._qc().derivative(parent, path, 'repair', 'r2', '局部修音', start=0, end=1)
+    preview = path.with_name('repaired_preview.mp4')
+    opened = []
+    popen = subprocess.Popen
+
+    def open_or_run(args, *rest, **kwargs):
+        if args[0] in ('explorer.exe', 'open', 'xdg-open'):
+            opened.append(args)
+            return
+        return popen(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'Popen', open_or_run)
+    assert not preview.exists()
+    assert api.workbench_reveal(repair['id'], True)
+    info = probe(preview, api._service.config['ffprobe'])
+    assert next(s for s in info['streams'] if s['codec_type'] == 'audio')['codec_name'] == 'aac'
+    monkeypatch.setattr(audio_repair, 'ffmpeg', lambda *a: pytest.fail('preview already exists'))
+    api.workbench_reveal(repair['id'], True)
+    api.workbench_reveal(repair['id'])
+    assert len(opened) == 3
+    if opened[0][0] != 'xdg-open':
+        assert [Path(cmd[-1]) for cmd in opened] == [preview, preview, path]

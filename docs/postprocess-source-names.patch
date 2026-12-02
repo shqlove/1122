@@ -1,0 +1,80 @@
+--- a/postprocess.py
++++ b/postprocess.py
+@@ -103,5 +103,5 @@
+     files = [selected] if selected.is_file() else sorted(selected.glob('*.mp4'))
+     files = [p for p in files if p.suffix.lower() == '.mp4' and
+-             re.fullmatch(r'第\d+组_(?:即梦|优云智算H3)_.+\.mp4', p.name) and
++             re.fullmatch(r'第\d+组_(?:即梦|优云智算H3|万相3\.0|外部原片)_.+\.mp4', p.name) and
+              not any(x in p.stem for x in ('_最终', '_v2', '试听', '校准'))]
+     if not files:
+--- a/tests/test_pipeline.py
++++ b/tests/test_pipeline.py
+@@ -325,2 +325,68 @@
+     for delay in cfg['audio']['spatial']['delaysMs']:
+         assert abs(signal[4800 + delay * 48]) > .005
++
++
++@pytest.mark.parametrize('channel', ['万相3.0', '外部原片', '即梦', '优云智算H3'])
++def test_workbench_named_source_and_exclusions(tmp_path, channel):
++    folder = tmp_path / '工作台原片' / '换牌桌_5cbfe174'
++    folder.mkdir(parents=True)
++    cfg = {'inputRoot': str(tmp_path)}
++    source = folder / f'第00组_{channel}_换牌桌_upscale_abcdef123456.mp4'
++    source.touch()
++    assert p.source_files(str(source), cfg) == (folder, [source])
++    for token in ('_v2', '_最终', '试听', '校准', '后期'):
++        rejected = source.with_stem(source.stem + token)
++        rejected.touch()
++        with pytest.raises(ValueError):
++            p.source_files(str(rejected), cfg)
++    invalid = folder / '第00组_万相3X0_换牌桌.mp4'
++    invalid.touch()
++    with pytest.raises(ValueError):
++        p.source_files(str(invalid), cfg)
++
++
++def test_wan_single_clip_from_workbench_to_named_final(context, tmp_path, monkeypatch):
++    monkeypatch.syspath_prepend(str(ROOT.parent / 'dialogue-video-production-workbench-main'))
++    from dialogue_tool import post_runner
++    from dialogue_tool.service import Service
++    from dialogue_tool.workbench import PostWorkbench
++
++    cfg, _, source, _, _ = context
++    current = p.load(ROOT / '流程配置.json')
++    cfg.update(audio=current['audio'], profileVersion=current['profileVersion'])
++    runtime = tmp_path / 'runtime'
++    save_json(runtime / '流程配置.json', cfg)
++    monkeypatch.setattr(p, 'HERE', runtime)
++    service = Service(dict(data=str(tmp_path / 'data'), postprocess_root=str(runtime)))
++    project = service.projects.create(source)
++    project['name'] = '换牌桌'
++    project['groups'] = [{'id': 'g1'}]
++    project['generation'] = {'model': 'wan3.0-video', 'tasks': {
++        'g1': {'output': str(source), 'sha256': sha256(source), 'status': 'downloaded'}}}
++    service.projects.save(project)
++    api = PostWorkbench(service)
++    raw, = api.workbench_library()['items']
++    # Captions bound under the old archive path must survive the bridge rename.
++    old_path = p.plan(str(source), cfg)
++    old = p.load(old_path)
++    old['jobs'][0]['workbench'] = {'item_id': raw['id']}
++    save_json(old_path, old)
++    srt = tmp_path / 'local.srt'
++    srt.write_text('1\n00:00:00,125 --> 00:00:01,875\n本地合成测试字幕\n', encoding='utf-8')
++    p.bind_captions(old_path, old['jobs'][0]['id'], srt, 'local-fixture')
++    old = p.load(old_path)
++    with monkeypatch.context() as patch:
++        patch.setattr('dialogue_tool.workbench.subprocess.Popen', lambda *args, **kwargs: None)
++        state = api.workbench_start_post([raw['id']], recognize=False)
++    run = runtime / 'workbench-runs' / state['id']
++    monkeypatch.setattr(sys, 'argv', ['post_runner', str(run / 'request.json')])
++    monkeypatch.setattr(p.ChatCut, 'call', lambda *args, **kwargs: pytest.fail('must reuse local subtitles'))
++    post_runner.main()
++    result = p.load(run / 'state.json')
++    assert result['status'] == 'complete', result
++    final, = p.load(result['manifests'][0])['jobs']
++    output = Path(final['output'])
++    assert output.parent.name.startswith('换牌桌_')
++    assert output.name.startswith('第01组_万相3.0_换牌桌_generation_') and output.name.endswith('_最终.mp4')
++    assert inspect(output, cfg['tools'])['frames'] == 48
++    assert p.load(old_path) == old

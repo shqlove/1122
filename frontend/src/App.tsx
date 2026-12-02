@@ -267,8 +267,9 @@ export default function App() {
       current.current = s.project?.id || "";
       setState(s);
       if (force || Date.now() - libAt.current > 7000) {
-        setLib(await api("workbench_library"));
-        libAt.current = Date.now();
+        const library = await api("workbench_library");
+        setLib(library);
+        libAt.current = library.runs.some((r: any) => r.status === "running") ? 0 : Date.now();
       }
       if (s.project) {
         const a = await api("agent_state", s.project.id);
@@ -371,12 +372,17 @@ export default function App() {
   const playbackPublication = media?.kind === "post"
     ? lib.items.find((item: any) => item.id === media.id)?.publication ?? media.publication
     : undefined;
+  function openRaw() {
+    setOverview((v: any) => ({...v, tab: "videos", filter: "all", limit: 24}));
+    setPage("raw");
+  }
   function navButton([id, label, Icon]: typeof pages[number]) {
     return (
       <button key={id} data-page={id} className={page === id ? "nav-item active" : "nav-item"}
         onClick={() => {
-          if (id === "overview" || id === "raw") {
-            setOverview((v:any) => ({...v, tab:id === "raw" ? "videos" : "groups", filter:"all"}));
+          if (id === "raw") return openRaw();
+          if (id === "overview") {
+            setOverview((v:any) => ({...v, tab:"groups", filter:"all"}));
           }
           setPage(id);
         }}>
@@ -513,7 +519,7 @@ export default function App() {
               ) : page === "groups" ? (
                 <Groups />
               ) : page === "generate" ? (
-                <VideoStudio initialProjectId={p?.id} initialGroupIds={selected} onOpenTasks={() => setPage('tasks')} onOpenRaw={() => setPage('raw')} />
+                <VideoStudio initialProjectId={p?.id} initialGroupIds={selected} onOpenTasks={() => setPage('tasks')} onOpenRaw={openRaw} />
               ) : page === "tasks" ? (
                 <MyTasks onGenerate={() => {selectVideoSources([]); setPage('generate');}} onResume={(id:string) => {resumeVideoBatch(id); setPage('generate');}} onEdit={(draft:any) => {editVideoDraft(draft); setPage('generate');}} />
               ) : page === "post" ? (
@@ -601,7 +607,7 @@ const bridgeKinds = ["assembly", "external", "repair", "upscale"];
 
 function Overview() {
   const [qcId, setQcId] = useState("");
-  const { lib, overview: view, setOverview, goSource, goPost, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
+  const { page, lib, overview: view, setOverview, goSource, goPost, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
   const [batchAction,setBatchAction] = useState<string | null>(null), [batchResult,setBatchResult] = useState("");
   const [operating,setOperating] = useState(false);
   const [groupActionTarget,setGroupActionTarget] = useState<any>(null);
@@ -637,16 +643,16 @@ function Overview() {
   };
   const list = view.tab === "groups" ? filteredGroups : filteredVideos;
   return <>
-    <div className="overview-stats">
+    {page !== "raw" && <div className="overview-stats">
       <Card><CardContent><span>项目 / 集数</span><strong>{lib.projects.length}</strong></CardContent></Card>
       <Card><CardContent><span>全部图片组</span><strong>{groups.length}</strong></CardContent></Card>
       <Card><CardContent><span>生成视频 · 含拼接</span><strong>{videos.length}</strong></CardContent></Card>
-    </div>
+    </div>}
     <div className="section-heading wrap">
-      <div className="row" role="tablist" aria-label="素材类别">
+      {page !== "raw" && <div className="row" role="tablist" aria-label="素材类别">
         <Button role="tab" aria-selected={view.tab === "groups"} variant={view.tab === "groups" ? "default" : "outline"} onClick={() => change({tab: "groups", filter: "all"})}>全部图片组</Button>
         <Button role="tab" aria-selected={view.tab === "videos"} variant={view.tab === "videos" ? "default" : "outline"} onClick={() => change({tab: "videos", filter: "all"})}>全部生成视频</Button>
-      </div>
+      </div>}
       <Button variant="outline" disabled={busy} onClick={() => act(() => refresh(true))}><RefreshCw size={15} />刷新总览</Button>
     </div>
     <div className="toolbar overview-filters">
@@ -1812,7 +1818,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
                   <input
                     type="checkbox"
                     disabled={
-                      v.kind === "post" || bridgeKinds.includes(v.kind) ? !v.available || v.has_audio === false : !v.archive_path
+                      v.kind === "post" ? !v.available : !postEligible(v)
                     }
                     checked={picked.includes(v.id)}
                     onChange={(e) =>
@@ -1905,10 +1911,37 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
   );
 }
 
+function postEligible(v: any) {
+  if (v.trashed || v.has_audio === false) return false;
+  if (v.kind === "post") return !!v.source_path;
+  if (bridgeKinds.includes(v.kind)) return v.available;
+  return v.kind === "generation" && (!!v.archive_path || (v.model === wanModel && v.available));
+}
+
+function is2K(v: any) {
+  const resolution = String(v.resolution || "");
+  const size = resolution.match(/(\d+)\s*[x×]\s*(\d+)/i);
+  const w = Number(v.width || size?.[1]), h = Number(v.height || size?.[2]);
+  if (!(w && h)) return /^(2k|1440p)$/i.test(resolution);
+  const short = Math.min(w, h), long = Math.max(w, h);
+  return (short >= 1440 && short < 2160 && long < 3840) || (long === 2048 && short >= 1080);
+}
+
+function postVersion(v: any) {
+  const kind = v.source_kind || v.kind;
+  if (kind === "upscale") return is2K(v) ? "2K 超清" : "超清";
+  if (kind === "repair") return "局部修音";
+  if (kind === "assembly") return "完整拼接";
+  if (kind === "post") return "后期版本";
+  return is2K(v) ? "2K 原片" : "原片";
+}
+
 function Post() {
-  const { lib, p, postIds, setPostIds, act, working } = useApp();
+  const { lib, postIds, setPostIds, act, working } = useApp();
   const [scope, setScope] = useState("all"),
-    [showParts, setShowParts] = useState(false),
+    [filter, setFilter] = useState(postIds.length ? "all" : "pending2k"),
+    [search, setSearch] = useState(""),
+    [showParts, setShowParts] = useState(() => lib.items.some((v: any) => (v.assembly_id || v.segment?.count > 1) && postIds.includes(v.id))),
     [edit, setEdit] = useState<any>(null),
     [settings, setSettings] = useState<any>(null),
     [settingsError, setSettingsError] = useState("");
@@ -1919,12 +1952,35 @@ function Post() {
       .catch(e => setSettingsError(String(e)));
   };
   useEffect(loadSettings, []);
-  const items = lib.items.filter(
-    (v: any) =>
-      !v.trashed && (v.kind === "post" ? v.source_path : bridgeKinds.includes(v.kind) ? v.available && v.has_audio !== false : v.archive_path) &&
-      (showParts || !v.assembly_id || postIds.includes(v.id)) &&
-      (scope === "all" || v.project_id === p?.id),
-  );
+  const candidates = lib.items.filter(postEligible);
+  const projects = new Map<string, string>(candidates.map((v: any) => [v.project_id, v.project_name]));
+  const byId = new Map<string, any>(lib.items.map((v: any) => [v.id, v]));
+  const rawKeys = new Set(candidates.filter((v: any) => v.kind !== "post")
+    .flatMap((v: any) => [v.id, v.archive_path, v.path].filter(Boolean)));
+  const postBySource = new Map<string, any>();
+  for (const v of candidates) {
+    if (v.kind !== "post") continue;
+    // Library rows are newest first. An existing completed export still counts after a failed revision.
+    for (const key of [v.source_id, v.source_path].filter(Boolean)) {
+      const prior = postBySource.get(key);
+      if (!prior || (prior.status !== "complete" && v.status === "complete")) postBySource.set(key, v);
+    }
+  }
+  const postFor = (v: any) => v.kind === "post" ? v :
+    postBySource.get(v.id) || postBySource.get(v.archive_path) || postBySource.get(v.path);
+  const items = candidates.filter((v: any) => {
+    const source = byId.get(v.source_id) || v;
+    if ((!showParts && (source.assembly_id || source.segment?.count > 1)) || (scope !== "all" && v.project_id !== scope)) return false;
+    if (filter.includes("2k") && ((v.source_kind || source.kind) !== "upscale" || !is2K(v))) return false;
+    if (filter.startsWith("pending")) {
+      if (postFor(v)?.status === "complete") return false;
+      if (v.kind === "post" && (rawKeys.has(v.source_id) || rawKeys.has(v.source_path) ||
+          postBySource.get(v.source_path)?.id !== v.id)) return false;
+    }
+    return [v.project_name, postVersion(v), v.label, v.profile, v.path, v.source_path, v.archive_path]
+      .some(value => String(value || "").toLowerCase().includes(search.trim().toLowerCase()));
+  });
+  const selected = items.filter((v: any) => postIds.includes(v.id)).map((v: any) => v.id);
   const active = lib.runs.some((r: any) => r.status === "running");
   return (
     <>
@@ -1967,45 +2023,41 @@ function Post() {
       </div>
       <div className="section-heading">
         <h2>选择本次后期范围</h2>
-        <label className="check-label"><input type="checkbox" checked={showParts} onChange={e => setShowParts(e.target.checked)} />显示分段原片</label>
-        <Select value={scope} onChange={(e: any) => setScope(e.target.value)}>
-          <option value="all">全部已归档视频</option>
-          <option value="project">当前项目</option>
+      </div>
+      <div className="toolbar wrap">
+        <Input aria-label="搜索后期视频" placeholder="搜索片名、版本或文件名" value={search} onChange={e => {setSearch(e.target.value); setPostIds([]);}} />
+        <Select aria-label="后期版本筛选" value={filter} onChange={(e: any) => {setFilter(e.target.value); setPostIds([]);}}>
+          <option value="pending2k">待后期 · 2K 超清（推荐）</option>
+          <option value="pending">全部待后期</option>
+          <option value="2k">仅 2K 超清</option>
+          <option value="all">全部可后期（含已完成）</option>
         </Select>
+        <Select aria-label="后期项目筛选" value={scope} onChange={(e: any) => {setScope(e.target.value); setPostIds([]);}}>
+          <option value="all">全部项目与制作单</option>
+          {Array.from(projects, ([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </Select>
+        <label className="check-label"><input type="checkbox" checked={showParts} onChange={e => {setShowParts(e.target.checked); setPostIds([]);}} />显示分段原片</label>
       </div>
       <div className="notice subtle">
         缺少字幕时，会将所选原片音轨交给阿里云识别，再由 FFmpeg 合成字幕。
         完成记录自动复用；只处理本次明确勾选的视频。
       </div>
-      <div className="batch-toolbar"><Button variant="outline" onClick={()=>setPostIds([...new Set([...postIds,...items.map((v:any)=>v.id)])])}>选择全部可后期视频</Button><span>已选 {postIds.length} 条</span></div>
+      <div className="batch-toolbar"><Button variant="outline" disabled={!items.length} onClick={() => setPostIds(items.map((v: any) => v.id))}>全选当前筛选结果</Button><span>已选 {selected.length} 条</span></div>
       <div className="post-table">
         <div className="table-head">
-          <span>选择 / 视频</span>
-          <span>项目与版本</span>
-          <span>状态</span>
-          <span>操作</span>
+          {["片名", "版本", "分辨率 / 时长", "质检状态", "后期状态", "操作"].map(label => <span key={label}>{label}</span>)}
         </div>
         {items.map((v: any) => (
           <div className="table-row" key={v.id}>
             <label className="check-label">
-              <input
-                type="checkbox"
-                checked={postIds.includes(v.id)}
-                onChange={(e) =>
-                  setPostIds(
-                    e.target.checked
-                      ? [...postIds, v.id]
-                      : postIds.filter((id: string) => id !== v.id),
-                  )
-                }
-              />
-              {v.label || `第 ${String(v.group_number).padStart(2, "0")} 组`}
+              <input type="checkbox" checked={selected.includes(v.id)} onChange={e =>
+                setPostIds(e.target.checked ? [...selected, v.id] : selected.filter((id: string) => id !== v.id))} />
+              <span>{v.project_name}{v.group_number > 0 && <small>第 {v.group_number} 组</small>}</span>
             </label>
-            <div>
-              <strong>{v.project_name}</strong>
-              <small>{v.kind === "post" ? v.profile : v.label || "原始生成视频"}</small>
-            </div>
-            <Status value={v.status} />
+            <div>{postVersion(v)}{v.kind === "post" && <small>{v.profile}</small>}</div>
+            <div>{v.width && v.height ? `${v.width}×${v.height}` : v.resolution || "未知尺寸"}<small>{v.duration ? `${Number(v.duration).toFixed(1)} 秒` : "未知时长"}</small></div>
+            <span>{v.qc_status === "approved" ? "已通过" : v.qc_status === "needs_work" ? "需处理" : "待质检"}</span>
+            <div>{postFor(v) ? <Status value={postFor(v).status} /> : "待后期"}</div>
             <div className="row">
               <Button
                 variant="ghost"
@@ -2034,25 +2086,25 @@ function Post() {
         ))}
         {!items.length && (
           <Empty
-            title="还没有归档原片"
-            body="生成视频下载并归档后，可在这里开始后期。"
+            title="当前筛选没有视频"
+            body="可切换到全部待后期，或调整片名和项目筛选。"
           />
         )}
       </div>
       <div className="sticky-actions">
         <span>
-          本次选择 <strong>{postIds.length}</strong> 条
+          本次选择 <strong>{selected.length}</strong> 条
         </span>
         <Button variant="ghost" onClick={() => setPostIds([])}>
           清空选择
         </Button>
         <Button
           disabled={
-            working || active || !postIds.length || !settings?.available || !!settingsError
+            working || active || !selected.length || !settings?.available || !!settingsError
           }
           onClick={() =>
             act(
-              () => api("workbench_start_post", postIds, true, null),
+              async () => { await api("workbench_start_post", selected, true, null); setPostIds([]); },
               "已启动所选视频的后期处理",
             )
           }
@@ -2072,6 +2124,7 @@ function Post() {
                 <div>
                   <strong>{r.count} 条视频</strong>
                   <p>{r.message}</p>
+                  {r.progress && <progress aria-label="后期批次进度" max={r.progress.total} value={r.progress.done + r.progress.failed} />}
                   <small>
                     {new Date(r.started_at * 1000).toLocaleString()}
                   </small>
@@ -2084,7 +2137,7 @@ function Post() {
       )}
       {edit && (
         <Modal
-          title={`第 ${edit.group_number} 组 · 编辑字幕`}
+          title={`${edit.project_name} · 编辑字幕`}
           description="保存时建立新的后期版本，保留已有成片。时间轴须为有效 SRT。"
           wide
           onClose={() => setEdit(null)}
@@ -2102,6 +2155,7 @@ function Post() {
                   text: edit.text,
                   revision: edit.revision,
                 });
+                setPostIds([]);
                 setEdit(null);
               }, "已开始导出字幕修订版")
             }

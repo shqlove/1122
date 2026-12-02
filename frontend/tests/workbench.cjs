@@ -282,7 +282,7 @@ const assert = require("node:assert/strict");
               }
               if (name === "workbench_library")
                 return {
-                  items: window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
+                  items: window.__postRows ? [...items, ...window.__postRows] : window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
                     ...items[0], id:'wan-raw-'+i, model:'wan3.0-video', project_id:id,
                     project_name:'万相回归原片 '+i, context_ir:null, resolution:'480P', ratio:'adaptive'
                   }))] : window.__publishedFixture ? [...items, {...items[1],id:"published-post",group_number:2,path:"published.mp4",publication}]
@@ -292,7 +292,7 @@ const assert = require("node:assert/strict");
                     { id: p.id, name: p.name, groups: p.groups.length, generated: 1 },
                     ...(window.__imported ? Array.from({length: 20}, (_, i) => ({id: `old${i}`, name: `历史项目${i}`, groups: 1, generated: 0})) : []),
                   ],
-                  runs: [],
+                  runs: window.__postRuns || [],
                   post_available: true,
                 };
               if (name === "agent_state")
@@ -511,6 +511,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('status').filter({hasText:'此旧轮次查询结束'}).waitFor();
   console.log('PASS: legacy task recovery is explicit, bound to the saved item, and never triggered by viewing');
   await page.getByRole('button',{name:'后期制作',exact:true}).click();
+  await page.getByLabel('后期版本筛选').selectOption('all');
   await page.locator('.table-row input[type=checkbox]').first().check();
   await page.getByRole("button", { name: "开始 / 继续后期" }).click();
   assert.deepEqual(
@@ -854,7 +855,7 @@ const assert = require("node:assert/strict");
   await page.keyboard.press('Escape');
   await page.locator('.media-card input[type=checkbox]').check();
   await page.getByRole('button', {name:'选中 1 条送后期', exact:true}).click();
-  assert.equal(await page.locator('.section-heading select').inputValue(), 'all');
+  assert.equal(await page.getByLabel('后期项目筛选').inputValue(), 'all');
   await page.getByRole('button', {name: '图片组总览', exact: true}).click();
   await page.setViewportSize({width: 820, height: 520});
   assert.ok(await page.locator('.main-content').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
@@ -1063,6 +1064,12 @@ const assert = require("node:assert/strict");
   await page.getByRole('button',{name:'打开所在文件夹',exact:true}).waitFor();
   assert.equal(await page.evaluate(n=>window.__calls.slice(n).filter(c=>['workbench_video_refresh','workbench_video_approve_batch','workbench_video_create_batch','workbench_start_post'].includes(c[0])).length,autoBefore),0);
   console.log('PASS: automatic polling renders separate platform/download/assembly progress, transient retry and stale status, then complete playback without manual refresh or payment');
+  await page.getByRole('button', {name:'前往原片库',exact:true}).click();
+  assert.equal(await page.locator('.nav-item.active').innerText(), '原片库');
+  assert.equal(await page.getByRole('tab',{name:'全部图片组'}).count(), 0);
+  assert.equal(await page.locator('.overview-stats').count(), 0);
+  await page.locator('.media-card').first().waitFor();
+  await page.getByRole('button', {name:'视频生成',exact:true}).click();
   // Restore only mocked unsubmitted rows to exercise stale cards and aggregate balances.
   await page.evaluate(()=>window.__videoJobs.slice(0,2).forEach(j=>{j.phase='awaiting_approval';delete j.submit_id;for(const key of ['task_status','platform_complete','local_available','complete_ready','complete_id','complete_url','complete_output','tracking'])delete j[key];}));
   await page.getByRole('button',{name:'刷新记录',exact:true}).click();
@@ -1223,6 +1230,56 @@ const assert = require("node:assert/strict");
   await page.evaluate(()=>{window.__wanLibrary=false;});
   await page.getByRole('button',{name:'刷新总览'}).click();
   console.log('PASS: Wan raw cards link only to real projects and omit group and Context-IR labels');
+  await page.evaluate(() => {
+    const base = {kind:'upscale', project_name:'换牌桌',project_id:'scene-abc',available:true,status:'downloaded',
+                  width:2560,height:1440,duration:8,qc_status:'approved',group_number:0};
+    window.__postRows = [
+      {...base,id:'low',kind:'generation',model:'wan3.0-video',width:854,height:480,path:'480.mp4'},
+      {...base,id:'repaired',kind:'repair',width:854,height:480,path:'修音.mp4'},
+      {...base,id:'smaller',width:960,height:540,path:'小尺寸.mp4'},
+      {...base,id:'native',kind:'generation',model:'wan3.0-video',path:'2K原片.mp4'},
+      {...base,id:'old2k',path:'旧版.mp4'},
+      {...base,id:'old-export',kind:'post',source_kind:'upscale',source_id:'old2k',source_path:'旧版.mp4',status:'complete',captions:true},
+      {...base,id:'ready2k',path:'WINK_ABC.mp4'},
+      {...base,id:'other2k',project_id:'scene-other',project_name:'换座位',path:'other.mp4'}
+    ];
+  });
+  await page.getByRole('button',{name:'刷新总览'}).click();
+  await page.getByRole('button',{name:'后期制作',exact:true}).click();
+  const postFilter = page.getByLabel('后期版本筛选');
+  assert.equal(await postFilter.inputValue(), 'pending2k');
+  assert.equal(await page.locator('.table-row').count(),2);
+  assert.equal(await page.locator('.table-row :checked').count(),0);
+  await page.getByRole('button',{name:'全选当前筛选结果'}).click();
+  assert.equal(await page.locator('.table-row :checked').count(),2);
+  await page.getByLabel('后期项目筛选').selectOption('scene-abc');
+  assert.equal(await page.locator('.table-row :checked').count(),0);
+  await page.getByLabel('搜索后期视频').fill('wink_abc');
+  await page.getByRole('button',{name:'全选当前筛选结果'}).click();
+  assert.match(await page.locator('.table-row').innerText(), /已通过/);
+  await page.getByRole('button',{name:'开始 / 继续后期',exact:true}).click();
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_start_post').at(-1)[1]), ['ready2k']);
+  assert.equal(await page.locator('.table-row :checked').count(),0);
+  await page.getByLabel('搜索后期视频').fill('');
+  await postFilter.selectOption('pending');
+  assert.equal(await page.locator('.table-row').count(),5);
+  await postFilter.selectOption('2k');
+  assert.equal(await page.locator('.table-row').count(),3);
+  await postFilter.selectOption('all');
+  await page.getByRole('button',{name:'编辑字幕',exact:true}).and(page.locator('button:enabled')).last().click();
+  await page.getByRole('heading',{name:'换牌桌 · 编辑字幕'}).waitFor();
+  await page.keyboard.press('Escape');
+  await page.evaluate(()=>{window.__postRuns = [{id:'local-run', status:'running',count:3,started_at:1,
+    progress:{done:1,failed:0,total:3,current:'换牌桌'}, message:'正在处理第 2/3 条：换牌桌（已完成 1，失败 0）'}];});
+  await page.getByText('正在处理第 2/3 条：换牌桌（已完成 1，失败 0）').waitFor();
+  assert.equal(await page.getByLabel('后期批次进度').getAttribute('value'),'1');
+  await page.evaluate(()=>{window.__postRuns[0].message='已处理第 2/3 条：换牌桌（已完成 2，失败 0）';window.__postRuns[0].progress.done=2;});
+  await page.getByText('已处理第 2/3 条：换牌桌（已完成 2，失败 0）').waitFor();
+  assert.equal(await page.getByLabel('后期批次进度').getAttribute('value'),'2');
+  await page.evaluate(()=>{delete window.__postRows; delete window.__postRuns;});
+  await page.getByRole('button',{name:'原片库',exact:true}).click();
+  await page.getByRole('button',{name:'刷新总览'}).click();
+  console.log('PASS: 2K batch selection excludes low resolution and completed versions, searches scene files, clears submitted IDs');
   const qcStart = await page.evaluate(() => window.__calls.length);
   await page.getByRole('button', {name:'导入外部原片做质检'}).click();
   const qc = page.getByRole('dialog');
@@ -1259,6 +1316,9 @@ const assert = require("node:assert/strict");
   await qc.getByText('外部原片 · 局部修音 · 与上方父版本对比').waitFor();
   await qc.getByRole('button', {name:'识别当前原片并核对台词'}).click();
   await qc.locator('ins').filter({hasText:/^我$/}).waitFor();
+  await qc.getByRole('button', {name:'打开新版本复核'}).click();
+  await qc.getByRole('button', {name:'① 打开原片去 Wink 超清'}).click();
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_reveal').at(-1)), ['workbench_reveal','qc-repair',true]);
   await qc.getByRole('button', {name:'② 回填高清版'}).click();
   await qc.getByText('外部原片 · 超清 · 与上方父版本对比').waitFor();
   await qc.getByRole('button', {name:'③ 送后期加字幕与 BGM'}).click();

@@ -585,7 +585,7 @@ export function SceneQcPanel({
               <Button
                 variant="outline"
                 onClick={() =>
-                  run("打开原片目录", () => api("workbench_reveal", targetId))
+                  run("打开原片目录", () => api("workbench_reveal", targetId, true))
                 }
               >
                 ① 打开原片去 Wink 超清

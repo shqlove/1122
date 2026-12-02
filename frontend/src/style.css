@@ -721,12 +721,13 @@ h1 {
   border: 1px solid #e5ebf3;
   border-radius: 11px;
   background: white;
-  overflow: hidden;
+  overflow-x: auto;
 }
 .table-head,
 .table-row {
   display: grid;
-  grid-template-columns: 120px minmax(180px, 1fr) 90px 155px;
+  min-width: 690px;
+  grid-template-columns: minmax(140px, 2fr) minmax(70px, 1fr) minmax(84px, 1fr) 56px 68px 125px;
   gap: 15px;
   padding: 15px 19px;
   align-items: center;
@@ -748,6 +749,7 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.table-row .check-label { overflow-wrap: anywhere; }
 .table-row small {
   display: block;
   margin-top: 5px;
@@ -1187,16 +1189,6 @@ pre {
   .body-row:has(.agent-panel:not(.closed)) .form-grid {
     grid-template-columns: 1fr 1fr;
   }
-  .body-row:has(.agent-panel:not(.closed)) .table-head,
-  .body-row:has(.agent-panel:not(.closed)) .table-row {
-    grid-template-columns: 90px minmax(120px, 1fr) 70px;
-  }
-  .body-row:has(.agent-panel:not(.closed)) .table-row > div:last-child {
-    grid-column: 2/-1;
-  }
-  .body-row:has(.agent-panel:not(.closed)) .table-head > span:last-child {
-    display: none;
-  }
   .body-row:has(.agent-panel:not(.closed)) .settings-grid {
     grid-template-columns: 1fr;
   }
@@ -1280,7 +1272,7 @@ pre {
   .section-heading > .row { min-width: 0; }
   .form-grid, .settings-grid { grid-template-columns: 1fr 1fr; }
   .workflow-strip { flex-wrap: wrap; gap: 9px; }
-  .table-head, .table-row { grid-template-columns: 80px minmax(100px, 1fr) 65px 125px; gap: 8px; padding: 13px 12px; }
+  .table-head, .table-row { gap: 8px; padding: 13px 12px; }
   .post-flow { gap: 10px; }
   .post-flow > div > div { padding: 14px; }
   .post-flow h3 { font-size: 13px; }
