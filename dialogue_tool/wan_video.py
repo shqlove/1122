@@ -83,17 +83,51 @@ def prepare(service, config, request_id, source=None):
     return jid
 
 
-def api_key(config):
-    dedicated = Path.home() / '.dialogue-workbench' / 'wan-video-api-key.txt'
+def _key_path():
+    return Path.home() / '.dialogue-workbench' / 'wan-video-api-key.txt'
+
+
+def _local_key(config):
+    dedicated = _key_path()
     if dedicated.exists():
-        key = dedicated.read_text(encoding='utf-8-sig').strip()
-        if not key or any(ch.isspace() for ch in key):
-            raise WanError('请在万相专用文件 wan-video-api-key.txt 中保存一行完整的 API Key')
-        return key
-    key = (os.environ.get('DASHSCOPE_API_KEY') or credentials(config)[0] or '').strip()
+        return '万相专用文件', dedicated.read_text(encoding='utf-8-sig').strip()
+    if os.environ.get('DASHSCOPE_API_KEY'):
+        return '环境变量 DASHSCOPE_API_KEY', os.environ['DASHSCOPE_API_KEY'].strip()
+    key = (credentials(config)[0] or '').strip()
+    return ('本机阿里云配置' if key else '未配置'), key
+
+
+def api_key(config):
+    source, key = _local_key(config)
+    if source == '万相专用文件' and (not key or any(ch.isspace() for ch in key)):
+        raise WanError('请在万相专用文件 wan-video-api-key.txt 中保存一行完整的 API Key')
     if not key:
         raise WanError('请设置 DASHSCOPE_API_KEY 或运行“配置阿里云语音识别.bat”配置本机百炼 Key，然后重新确认费用')
     return key
+
+
+def _valid_key(key):
+    return isinstance(key, str) and bool(re.fullmatch(r'sk-[A-Za-z0-9_-]+', key))
+
+
+def key_status(config):
+    source, key = _local_key(config)
+    return {'source': source, 'valid': _valid_key(key)}
+
+
+def save_key(key):
+    key = key.strip() if isinstance(key, str) else ''
+    if not _valid_key(key):
+        raise WanError('请填写以 sk- 开头的完整百炼 API Key')
+    path = _key_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            output.write(key)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def request(key, path, body=None):

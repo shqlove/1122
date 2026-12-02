@@ -663,16 +663,12 @@ export function SceneQcPanel({
                 ② 回填高清版
               </Button>
               <Button disabled={target.has_audio === false} onClick={() => {addToPost(high?.id || targetId,false);setMessage("已加入后期清单");}}>加入后期清单（累加不覆盖）</Button>
+              {!high && target.kind !== "upscale" && <span className="notice">当前尚未回填超清版，直接加入将送原片；建议先走 Wink 超清再进后期</span>}
               <Button disabled={target.has_audio === false} onClick={() => addToPost(high?.id || targetId,true)}>立即前往后期</Button>
             </div>
           </>
         )}
-        <details>
-          <summary>云端超分接入状态</summary>
-          {state.providers.map((p: any) => (
-            <p key={p.id}>{p.note}</p>
-          ))}
-        </details>
+        <p className="muted">单条超清可在质检通过后打开原片去 Wink，再回填高清版。批量处理请在原片库勾选视频并导出待超清包，保留文件名前八位编号，完成后选择 Wink 输出文件夹回填。</p>
       </section>
       {(busy || message || dirty) && (
         <p role="status" className="qc-feedback">

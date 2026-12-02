@@ -386,6 +386,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               'group_ids': parent.get('group_ids') or linkage.get('group_ids'),
                               'source_id': parent.get('id'), 'source_path': job['source'],
                               'source_kind': parent.get('kind'), 'qc_status': parent.get('qc_status'),
+                              'qc_scene_sheet_id': parent.get('qc_scene_sheet_id'),
                               'width': job.get('media', {}).get('width') or parent.get('width'),
                               'height': job.get('media', {}).get('height') or parent.get('height'),
                               'resolution': parent.get('resolution'),

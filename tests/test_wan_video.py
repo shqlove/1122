@@ -171,6 +171,23 @@ def test_dedicated_wan_key_precedes_shared_credentials(monkeypatch, tmp_path):
         wan.api_key({})
 
 
+def test_local_wan_settings_never_return_key_or_request_network(qc_media, tmp_path, monkeypatch):
+    host, _, _ = qc_media
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    monkeypatch.delenv('DASHSCOPE_API_KEY', raising=False)
+    monkeypatch.setattr(wan, 'credentials', lambda cfg: ('', ''))
+    monkeypatch.setattr(wan, 'request', lambda *a: pytest.fail('settings must stay offline'))
+    assert host.wan_key_status() == {'source': '未配置', 'valid': False}
+    monkeypatch.setenv('DASHSCOPE_API_KEY', 'bad key')
+    assert host.wan_key_status() == {'source': '环境变量 DASHSCOPE_API_KEY', 'valid': False}
+    result = host.wan_save_key('sk-test-private')
+    assert result == host.wan_key_status() == {'source': '万相专用文件', 'valid': True}
+    with pytest.raises(ValueError, match='百炼') as error:
+        host.wan_save_key('bad-private')
+    assert 'bad-private' not in str(error.value)
+    assert wan._key_path().read_text('utf8') == 'sk-test-private'
+
+
 def saved_submission(host, duration=5):
     queue = host._video_queue
     jid = host.workbench_wan_prepare({**CONFIG, 'duration': duration}, 'c'*32)['batch_id']

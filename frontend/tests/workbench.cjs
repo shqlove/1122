@@ -96,6 +96,13 @@ const assert = require("node:assert/strict");
             (_, name) =>
             async (...args) => {
               window.__calls.push([name, ...args]);
+              if (name === "wan_save_key" || name === "wan_key_status") return {valid:true, source:"万相专用文件"};
+              if (name === "qc_batch_export_for_upscale") return {count:args[0].length, directory:"Wink 输入"};
+              if (name === "qc_batch_import_upscaled_dir") return {success:1, failed:1, skipped:1, unmatched:1, rows:[
+                {status:"success", filename:"abc12345__成片_超清.mp4", item_id:"latest-raw", message:"1480×1108"},
+                {status:"failed", filename:"bad.mp4", message:"时长偏差超过 0.5 秒"},
+                {status:"skipped", filename:"old.mp4", message:"已回填"},
+                {status:"unmatched", filename:"other.mp4", message:"未匹配到导出记录"}]};
               if (name === "qc_import_external") {
                 const external = {id:"qc-external",kind:"external",project_id:"external-test",project_name:"第四课试片",
                   label:"外部原片",status:"downloaded",available:true,duration:6,resolution:"96×64"};
@@ -790,11 +797,48 @@ const assert = require("node:assert/strict");
   await page.setViewportSize(beforeSkillsViewport);
   console.log('PASS: publish and cleanup lock each other immediately, recheck stale preflight, and preserve read-only cleanup history');
   await page.getByRole("button", {name:"成片库",exact:true}).click();
+  await page.evaluate(() => {
+    window.__postRows = [{id:"scene-post",kind:"post",available:true,project_id:"scene-tested",project_name:"茶楼 Finale",
+      path:"TeaRoom.MP4",status:"complete",group_number:0}];
+    window.__rawProjects = [{id:"scene-tested",name:"茶楼 Finale"}];
+    window.dispatchEvent(new Event("pywebviewready"));
+  });
+  const libraryProject = page.getByLabel("成片项目或制作单筛选");
+  await libraryProject.selectOption("scene-tested");
+  await page.getByPlaceholder("搜索项目或组号").fill("fINALE");
+  assert.equal(await page.locator(".media-card").count(), 1);
+  await page.getByPlaceholder("搜索项目或组号").fill("");
+  await libraryProject.selectOption("all");
+  await page.getByRole("button",{name:"选择筛选结果",exact:true}).click();
+  await page.getByRole("button",{name:"为所选 2 条成片选择手机"}).click();
+  await page.getByLabel("final.mp4 发给 01 号").check();
+  await page.getByLabel("TeaRoom.MP4 发给 02 号").check();
+  const crowded = page.getByRole("alert").filter({hasText:"自动发布阻塞"});
+  assert.equal(await crowded.count(),0);
+  await page.getByLabel("TeaRoom.MP4 发给 01 号").check();
+  await crowded.waitFor();
+  assert.ok(await page.getByRole("button",{name:/确认分发/}).isEnabled());
+  await page.getByLabel("TeaRoom.MP4 发给 01 号").uncheck();
+  assert.equal(await crowded.count(),0);
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => { delete window.__postRows; delete window.__rawProjects; });
   await page.getByRole("button", { name: "创作助手", exact: true }).click();
+  await page.getByText(/创作助手用于旧剧项目/).waitFor();
   await page.getByText("Agent 已连接", {exact: true}).waitFor();
   assert.equal(await page.evaluate(() => window.__calls.filter(v => v[0] === "agent_models").length), 0);
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("heading", { name: "chuli 后期流程" }).waitFor();
+  const wanCard = page.getByRole("heading", {name:"万相 3.0 / 阿里云百炼 API Key"}).locator("..");
+  const wanSecret = wanCard.locator("input");
+  assert.equal(await wanSecret.getAttribute("type"), "password");
+  await wanSecret.fill("sk-ui-fixture");
+  await wanCard.getByRole("button", {name:"保存到本机"}).click();
+  await wanCard.getByText("万相专用文件 · 格式正确").waitFor();
+  await wanCard.getByRole("button", {name:"检查配置状态"}).click();
+  assert.equal(await wanSecret.inputValue(), "");
+  assert.ok(!(await wanCard.innerText()).includes("sk-ui-fixture"));
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>["wan_key_status","wan_save_key"].includes(c[0]))),
+    [["wan_save_key","sk-ui-fixture"],["wan_key_status"]]);
   await page.setViewportSize({ width: 1100, height: 700 });
   assert.equal(
     await page.evaluate(
@@ -1384,7 +1428,7 @@ const assert = require("node:assert/strict");
     const base={project_id:'scene-review',project_name:'预审茶楼',available:true,status:'downloaded',model:'wan3.0-video',width:1920,height:1438};
     window.__rawProjects=[{id:base.project_id,name:base.project_name,batch_name:'预审批次'}];
     window.__postRows=[{...base,id:'old-raw',kind:'generation',has_children:true},
-      {...base,id:'latest-raw',kind:'upscale',parent_id:'old-raw',qc_status:'approved',ai_triage:'ai_suggest_repair'}];
+      {...base,id:'latest-raw',kind:'upscale',width:1480,height:1108,path:'Wink.mp4',parent_id:'old-raw',qc_status:'approved',ai_triage:'ai_suggest_repair'}];
   });
   await page.getByRole('button',{name:'刷新总览'}).click();
   const rawProject=page.getByLabel('素材项目筛选');
@@ -1395,6 +1439,12 @@ const assert = require("node:assert/strict");
   await leafToggle.uncheck();
   assert.equal(await page.locator('.media-card').count(),2);
   await rawProject.selectOption('scene-review');
+  await page.getByLabel('素材状态筛选').selectOption({label:'高清 / 2K 超清'});
+  assert.equal(await page.locator('.media-card').count(),1);
+  await page.getByRole('button',{name:'全选当前筛选结果',exact:true}).click();
+  await page.getByRole('button',{name:'批量导出待超清包（去 Wink）'}).click();
+  await page.getByText(/已导出 1 条至 Wink 输入/).waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='qc_batch_export_for_upscale').at(-1)[1]),['latest-raw']);
   await page.getByLabel('素材状态筛选').selectOption('ai_suggest_repair');
   await page.locator('.media-card').getByText('质检已通过',{exact:true}).waitFor();
   await page.getByRole('button',{name:'全选当前筛选结果',exact:true}).click();
@@ -1438,6 +1488,8 @@ const assert = require("node:assert/strict");
   assert.ok(!(await page.evaluate(()=>window.__calls.some(c=>c[0]==='repair_audio_batch_apply'))));
   await qc.getByRole('button',{name:'确认 0.6 积分并一键链式修音'}).click();
   await qc.getByText('合并修音 · 与上方父版本对比').waitFor();
+  const rawWarning = qc.getByText('当前尚未回填超清版，直接加入将送原片；建议先走 Wink 超清再进后期');
+  await rawWarning.waitFor();
   await qc.getByRole('button',{name:'加入后期清单（累加不覆盖）'}).click();
   await qc.getByRole('button', {name:'查询精确 IndexTTS 报价'}).click();
   await qc.getByText('本句报价 0.3 积分').waitFor();
@@ -1464,10 +1516,19 @@ const assert = require("node:assert/strict");
   assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_reveal').at(-1)), ['workbench_reveal','qc-repair',true]);
   await qc.getByRole('button', {name:'② 回填高清版'}).click();
   await qc.getByText('外部原片 · 超清 · 与上方父版本对比').waitFor();
+  assert.equal(await rawWarning.count(),0);
   await qc.getByRole('button', {name:'加入后期清单（累加不覆盖）'}).click();
   await qc.getByText('已加入后期清单',{exact:true}).waitFor();
   await qc.getByRole('button', {name:'立即前往后期'}).click();
   assert.equal(await page.locator('.post-table input:checked').count(),2);
+  await page.getByRole('button',{name:'原片库',exact:true}).click();
+  await page.getByRole('button',{name:'从文件夹批量回填 2K 超清'}).click();
+  const report = page.getByRole('dialog',{name:'Wink 批量回填结果'});
+  await report.getByText('成功 1 条 · 跳过 1 条 · 失败 1 条 · 未匹配 1 个').waitFor();
+  assert.equal(await report.getByRole('listitem').count(),4);
+  await report.getByRole('button',{name:'将本次成功回填的 1 条全部加入后期清单'}).click();
+  await page.getByRole('button',{name:'后期制作',exact:true}).click();
+  assert.equal(await page.locator('.post-table input:checked').count(),3);
   const qcCalls = await page.evaluate(n => window.__calls.slice(n), qcStart);
   assert.deepEqual(qcCalls.filter(c => c[0] === 'repair_audio_apply'), [['repair_audio_apply','qc-quote',0.3]]);
   assert.equal(qcCalls.filter(c => c[0] === 'qc_transcribe').length, 1);

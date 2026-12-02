@@ -70,6 +70,7 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
     distributable.filter(item => selected(item.id).includes(phone.slot)).map(item => item.id)
   ] as const).filter(([, ids]) => ids.length));
   const copies = Object.values(assignments).reduce((n, ids) => n + ids.length, 0);
+  const crowded = phones.filter(phone => (assignments[phone.slot]?.length || 0) > 1);
   const receipt = batches.find(batch => batch.id === receiptId);
   const pendingJobs = state?.jobs.filter(job => job.phase !== "done") || [];
 
@@ -109,6 +110,9 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
           <strong> → {phones.filter(p => selected(item.id).includes(p.slot)).map(p => p.slot + " 号" + (p.online ? "" : "（离线待传）")).join("、") || "待选手机"}</strong></div>)}
         {!distributable.length && <small className="muted">没有可分发的成片</small>}
       </section>
+      {!!crowded.length && <p className="notice error" role="alert">
+        {crowded.map(p => p.slot + " 号").join("、")} iPhone 已选多条成片。「技能大全 → 抖音发布」每次每台手机仅支持 1 条待发视频，单台一次分发多条会导致自动发布阻塞。建议每台每次仅发 1 条，发完再发下一条。
+      </p>}
       <div className="row wrap"><Button disabled={!state || busy || !copies || !!unassigned.length} onClick={() => run(() => api("phone_distribution_start", assignments))}>
         {busy ? "正在处理…" : `确认分发 · ${copies} 份至 ${Object.keys(assignments).length} 台手机`}</Button>
         {!!unassigned.length && <small>还有 {unassigned.length} 条成片待选手机</small>}</div>

@@ -3,7 +3,10 @@ import difflib
 import hashlib
 import math
 import bisect
+import os
 import shutil
+import stat
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +18,7 @@ from .providers import run
 from .project_run import workflow_lock
 from .projects import file_digest
 from .scene_sheet import SceneSheets, plan_segments
+from .video_archive import clean_name
 from .workbench import read_json, save_json
 
 DIMENSIONS = ('voice_conclusion', 'lines_conclusion', 'lips_conclusion', 'splice_conclusion')
@@ -321,22 +325,152 @@ class SceneQC:
                                     'sha256': file_digest(path), 'kind': kind, 'parent_id': target['id'],
                                     'parent_sha256': target['sha256'], 'label': prefix + ' · ' + label})
 
-    def upscale(self, target, source):
+    def upscale(self, target, source, *, batch_digest=None):
         source = Path(source).resolve(strict=True)
         if source.suffix.lower() != '.mp4':
             raise ValueError('请选择 Wink 导出的 MP4')
-        key = uuid.uuid4().hex
+        key = (hashlib.sha256(f"{target['id']}:{target['sha256']}:{batch_digest}".encode()).hexdigest()
+               if batch_digest else uuid.uuid4().hex)
         output = self.version_path(target, 'upscale', key)
+        temp = output.with_name(uuid.uuid4().hex + '.mp4')
         try:
-            shutil.copyfile(source, output)
-            info = media_info(output, self.config, require_mp4=True)
+            shutil.copyfile(source, temp)
+            if batch_digest and file_digest(temp) != batch_digest:
+                raise ValueError('Wink 文件在回填期间发生变化')
+            info = media_info(temp, self.config, require_mp4=True)
+            if batch_digest and any(info[k] <= target[k] for k in ('width', 'height')):
+                raise ValueError('超清版宽高均须大于父版本')
             if any(info[k] < target[k] or info[k] % 2 for k in ('width', 'height')):
                 raise ValueError('高清版宽高须为偶数，且两边均不能小于原片')
             if abs(info['duration'] - target['duration']) > .5:
                 raise ValueError('高清版与原片的时长偏差超过 0.5 秒')
-            return self.derivative(target, output, 'upscale', key, info['resolution'] + ' 超清',
-                                   source_tool='wink_manual', source_resolution=target['resolution'],
-                                   source_path=str(source))
-        except Exception:
-            output.unlink(missing_ok=True)
-            raise
+            temp.replace(output)
+            try:
+                return self.derivative(target, output, 'upscale', key, info['resolution'] + ' 超清',
+                                       source_tool='wink_batch' if batch_digest else 'wink_manual',
+                                       source_resolution=target['resolution'], source_path=str(source))
+            except Exception:
+                output.unlink(missing_ok=True)
+                raise
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _export_mappings(self):
+        mappings = {}
+        for path in (self.folder / 'upscale-exports').glob('*/upscale-export-manifest.json'):
+            for row in read_json(path)['items']:
+                mappings[row['token']] = row
+        return mappings
+
+    def export_for_upscale(self, targets, destination):
+        from .audio_repair import make_preview
+        archive = self.folder / 'upscale-exports'
+        archive.mkdir(parents=True, exist_ok=True)
+        manifest_name = 'upscale-export-manifest.json'
+        with workflow_lock(archive), tempfile.TemporaryDirectory(dir=destination) as staging:
+            known = self._export_mappings()
+            manifest_path = destination / manifest_name
+            if manifest_path.exists():
+                previous = read_json(manifest_path)
+                if not isinstance(previous, dict) or not isinstance(previous.get('items'), list) or not all(
+                        isinstance(row, dict) and row.get('token') in known
+                        and known[row['token']]['target_id'] == row.get('target_id') for row in previous['items']):
+                    raise ValueError('目录已有其他匹配清单，请选择新的导出目录')
+            rows, copies = [], []
+            for target in targets:
+                identity = (target['id'], target['sha256'])
+                # Reuse the same token across exports, even after a short-hash collision.
+                seed = ':'.join(identity)
+                token = hashlib.sha256(seed.encode()).hexdigest()[:8]
+                while token in known and (known[token]['target_id'], known[token]['parent_sha256']) != identity:
+                    seed += '+'
+                    token = hashlib.sha256(seed.encode()).hexdigest()[:8]
+                name = token + '__' + clean_name(target.get('project_name') or '原片') + '.mp4'
+                master = Path(target['path'])
+                source = make_preview(master, self.config) if target['kind'] == 'repair' else master
+                staged = Path(staging) / name
+                shutil.copyfile(source, staged)
+                media_info(staged, self.config, require_mp4=True)
+                sha = file_digest(staged)
+                if (file_digest(master) if source != master else sha) != target['sha256']:
+                    raise ValueError(f'{name} 的父版本在导出期间发生变化')
+                dest = destination / name
+                if dest.exists():
+                    if file_digest(dest) != sha:
+                        raise ValueError(f'导出目录已有不同内容的 {name}，请更换目录')
+                else:
+                    copies.append((staged, dest))
+                row = dict(token=token, target_id=identity[0], parent_sha256=identity[1], export_filename=name,
+                           **{k: target[k] for k in ('width', 'height', 'duration')})
+                rows.append(row)
+                known[token] = row
+            manifest = {'items': rows}
+            archived = archive / uuid.uuid4().hex / manifest_name
+            created = []
+            try:
+                for staged, dest in copies:
+                    if os.name == 'nt':
+                        # Windows rename is atomic and refuses to replace an existing file.
+                        staged.rename(dest)
+                        created.append(dest)
+                    else:
+                        with dest.open('xb') as out:
+                            created.append(dest)
+                            with staged.open('rb') as incoming:
+                                shutil.copyfileobj(incoming, out)
+                save_json(archived, manifest)
+                archived.chmod(0o444)
+                packaged = Path(staging) / manifest_name
+                shutil.copy2(archived, packaged)
+                previous_mode = manifest_path.stat().st_mode if manifest_path.exists() else None
+                if previous_mode is not None and os.name == 'nt':
+                    manifest_path.chmod(previous_mode | stat.S_IWRITE)
+                try:
+                    packaged.replace(manifest_path)
+                except OSError:
+                    if previous_mode is not None:
+                        manifest_path.chmod(previous_mode)
+                    raise
+            except Exception:
+                for path in created:
+                    path.unlink(missing_ok=True)
+                if archived.exists():
+                    archived.chmod(0o600)
+                    archived.unlink()
+                raise
+        return manifest
+
+    def import_upscaled_dir(self, directory, items):
+        mappings = self._export_mappings()
+        by_id = {i['id']: i for i in items}
+        existing = {(i.get('parent_id'), i.get('parent_sha256'), i.get('sha256')): i
+                    for i in items if i['kind'] == 'upscale' and i.get('available')}
+        rows = []
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or path.suffix.lower() != '.mp4':
+                continue
+            row = {'filename': path.name}
+            rows.append(row)
+            mapping = mappings.get(path.stem[:8].lower())
+            if not mapping:
+                row.update(status='unmatched', message='未匹配到导出记录')
+                continue
+            try:
+                parent = by_id.get(mapping['target_id'])
+                if not parent:
+                    raise ValueError('找不到父版本')
+                target = self.target(parent)
+                if target['sha256'] != mapping['parent_sha256']:
+                    raise ValueError('父版本与导出时的 SHA-256 不一致')
+                sha = file_digest(path)
+                identity = (target['id'], target['sha256'], sha)
+                if identity in existing:
+                    row.update(status='skipped', message='已回填，跳过')
+                    continue
+                item = self.upscale(target, path, batch_digest=sha)
+                existing[identity] = item
+                row.update(status='success', item_id=item['id'], message=item['resolution'])
+            except Exception as exc:
+                row.update(status='failed', message=str(exc))
+        return {'rows': rows, **{s: sum(r['status'] == s for r in rows)
+                                 for s in ('success', 'failed', 'skipped', 'unmatched')}}

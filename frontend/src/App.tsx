@@ -607,6 +607,40 @@ function HistoryReference({ itemId, reference }: any) {
 
 const bridgeKinds = ["assembly", "external", "repair", "upscale"];
 
+type WinkReport = {
+  success: number; skipped: number; failed: number; unmatched: number;
+  rows: {filename: string; status: "success" | "skipped" | "failed" | "unmatched"; message: string; item_id?: string}[];
+};
+
+function WinkBatch({ ids }: { ids: string[] }) {
+  const { act, busy, setPostIds } = useApp();
+  const [report, setReport] = useState<WinkReport | null>(null);
+  const [message, setMessage] = useState("");
+  const labels = {success: "成功", skipped: "跳过", failed: "失败", unmatched: "未匹配"};
+  return <div className="row wrap">
+    <Button variant="outline" disabled={busy || !ids.length || ids.length > 100} onClick={() => act(async () => {
+      setMessage("");
+      const result = await api("qc_batch_export_for_upscale", ids);
+      if (result) setMessage(`已导出 ${result.count} 条至 ${result.directory} ${result.message || ""}`);
+    })}>批量导出待超清包（去 Wink）</Button>
+    <Button variant="outline" disabled={busy} onClick={() => act(async () => {
+      setMessage("");
+      setReport(await api("qc_batch_import_upscaled_dir"));
+    })}>从文件夹批量回填 2K 超清</Button>
+    {message && <p role="status">{message}</p>}
+    {report && <Modal title="Wink 批量回填结果" onClose={() => setReport(null)}>
+      <p>成功 {report.success} 条 · 跳过 {report.skipped} 条 · 失败 {report.failed} 条 · 未匹配 {report.unmatched} 个</p>
+      <ul>{report.rows.map(row => <li key={row.filename}>{labels[row.status]} · {row.filename} · {row.message}</li>)}</ul>
+      <Button disabled={!report.success} onClick={() => {
+        const added = report.rows.flatMap(row => row.status === "success" && row.item_id ? [row.item_id] : []);
+        setPostIds((old: string[]) => [...new Set([...old, ...added])]);
+        setMessage(`已将本次成功回填的 ${added.length} 条加入后期清单`);
+        setReport(null);
+      }}>将本次成功回填的 {report.success} 条全部加入后期清单</Button>
+    </Modal>}
+  </div>;
+}
+
 function Overview() {
   const [qcId, setQcId] = useState("");
   const { page, lib, overview: view, setOverview, goSource, goPost, setPostIds, setPage, act, busy, agent, setPanel, refresh, startVideo, startVideos } = useApp();
@@ -639,7 +673,7 @@ function Overview() {
   const filteredVideos = videos.filter((v: any) => (!raw || !latestOnly || view.filter === "trash" || (v.is_latest_version ?? !v.has_children)) &&
     (view.filter === "single" || view.filter === "trash" || !v.assembly_id) && matches(v) && (view.filter === "all" || view.filter === "trash" ||
     (raw && (v.ai_triage === view.filter || (v.qc_status || "pending") === view.filter || v.kind === view.filter ||
-      (view.filter === "2k" && v.kind === "upscale" && is2K(v)) || (view.filter === "wan" && v.model === wanModel))) ||
+      (view.filter === "wan" && v.model === wanModel))) ||
     (view.filter === "single" && v.kind === "generation") || (view.filter === "assembly" && v.kind === "assembly") ||
     (view.filter === "ir_on" && v.context_ir === true) || (view.filter === "ir_off" && v.context_ir === false)));
   const pickedGroups = groups.filter((g: any) => view.picked.includes(g.id));
@@ -681,7 +715,7 @@ function Overview() {
       </Select>
       <Select aria-label="素材状态筛选" value={view.filter} onChange={(e: any) => change({filter: e.target.value, ...((e.target.value==="trash")!==(view.filter==="trash")?{picked:[],videos:[]}: {})})}>
         <option value="all">全部状态</option><option value="trash">回收站</option>
-        {raw && Object.entries({pending:"待质检",...triageNames,approved:"质检已通过",repair:"已修音","2k":"2K 超清",wan:"万相 3.0"}).map(([key,label])=><option key={key} value={key}>{label}</option>)}
+        {raw && Object.entries({pending:"待质检",...triageNames,approved:"质检已通过",repair:"已修音",upscale:"高清 / 2K 超清",wan:"万相 3.0"}).map(([key,label])=><option key={key} value={key}>{label}</option>)}
         {view.tab === "groups" ? <><option value="ready">可生成</option><option value="generated">已生成过视频</option><option value="unmade">尚未生成</option><option value="review">人物待确认</option><option value="clean">清理检查已通过</option></> :
           <><option value="single">分段 / 单条原片</option><option value="assembly">完整拼接视频</option><option value="ir_on">Context-IR 开启</option><option value="ir_off">Context-IR 关闭</option></>}
       </Select>
@@ -724,6 +758,7 @@ function Overview() {
         <label className="check-label"><input type="checkbox" checked={latestOnly} onChange={e=>{setLatestOnly(e.target.checked);change({videos:[]});}}/>仅显示每条最新终版（隐藏已替代父版本）</label>
         <Button variant="outline" disabled={!filteredVideos.length} onClick={()=>change({videos:filteredVideos.filter((v:any)=>v.available || v.trashed).map((v:any)=>v.id)})}>全选当前筛选结果</Button>
         {view.filter !== "trash" && <BatchTriage ids={view.videos} refresh={refresh}/>}
+        {view.filter !== "trash" && <WinkBatch ids={view.videos}/>}
       </>}
       <div className="section-heading wrap"><h2>生成视频 <span>{filteredVideos.length} 条</span></h2><div className="row wrap">
         <Button variant="outline" onClick={() => act(async () => { const item = await api("qc_import_external"); if (item) { setQcId(item.id); await refresh(true); } })}>导入外部原片做质检</Button>
@@ -2226,7 +2261,12 @@ function SkillsPage({ connected }: { connected: boolean }) {
 }
 
 function LibraryPage() {
-  const { lib, p } = useApp();
+  const { lib } = useApp();
+  const [project, setProject] = useState("all");
+  const projectNames = new Map<string, string>();
+  for (const item of lib.items)
+    if (item.kind === "post" && item.project_id) projectNames.set(item.project_id, item.project_name || item.project_id);
+  for (const item of [...lib.projects, ...(lib.scene_projects || [])]) projectNames.set(item.id, item.name);
   const [phoneDialog, setPhoneDialog] = useState<{itemIds: string[], history: boolean} | null>(null);
   const [picked,setPicked] = useState<string[]>([]);
   const [filter, setFilter] = useState("all"),
@@ -2237,9 +2277,9 @@ function LibraryPage() {
       v.available && (filter==="trash"?v.trashed:!v.trashed) &&
       (filter === "all" || filter === "trash" ||
         (filter === "review" && !v.accepted) ||
-        (filter === "accepted" && v.accepted) ||
-        (filter === "project" && v.project_id === p?.id)) &&
-      `${v.project_name} ${v.group_number}`.includes(search),
+        (filter === "accepted" && v.accepted)) &&
+      (project === "all" || project === v.project_id || (v.qc_scene_sheet_id && project === "scene-" + v.qc_scene_sheet_id)) &&
+      `${v.project_name} ${v.group_number} ${v.path || ""}`.toLowerCase().includes(search.trim().toLowerCase()),
   );
   const libraryById = new Map<string, DistributionMedia>(lib.items.map((item: DistributionMedia) => [item.id, item]));
   const selectedPublished = picked.filter(id => libraryById.get(id)?.publication?.status === "published").length;
@@ -2251,15 +2291,18 @@ function LibraryPage() {
           <Search size={17} />
           <Input
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {setSearch(e.target.value); setPicked([]);}}
             placeholder="搜索项目或组号"
           />
         </div>
         <Select value={filter} onChange={(e: any) => {setFilter(e.target.value);setPicked([]);}}>
           <option value="all">全部成片</option><option value="trash">回收站</option>
-          <option value="project">当前项目</option>
           <option value="review">待验收</option>
           <option value="accepted">已验收</option>
+        </Select>
+        <Select aria-label="成片项目或制作单筛选" value={project} onChange={(e: any) => {setProject(e.target.value); setPicked([]);}}>
+          <option value="all">全部项目 / 制作单</option>
+          {Array.from(projectNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
         </Select>
         <span>{items.length} 条成片</span>
       </div>
@@ -2288,6 +2331,8 @@ function SettingsPage() {
   const [post, setPost] = useState<any>(null),
     [connection, setConnection] = useState<any>(null),
     [key, setKey] = useState(""),
+    [wanKey, setWanKey] = useState(""),
+    [wanStatus, setWanStatus] = useState<{source: string; valid: boolean} | null>(null),
     [files, setFiles] = useState<any>({ voices: [] }),
     [postError, setPostError] = useState(""), [filesError, setFilesError] = useState("");
   const loadPost = () => {
@@ -2307,6 +2352,25 @@ function SettingsPage() {
   useEffect(loadFiles, [p?.id]);
   return (
     <div className="settings-grid">
+      <Card><CardContent>
+        <h2>万相 3.0 / 阿里云百炼 API Key</h2>
+        <Field label="百炼 API Key"><Input type="password" autoComplete="off" value={wanKey}
+          onChange={e => setWanKey(e.target.value)} placeholder="sk-…" /></Field>
+        <div className="row wrap">
+          <Button disabled={busy || !wanKey.trim()} onClick={() => act(async () => {
+            const value = wanKey;
+            setWanKey("");
+            setWanStatus(null);
+            setWanStatus(await api("wan_save_key", value));
+          })}>保存到本机</Button>
+          <Button variant="outline" disabled={busy} onClick={() => act(async () => {
+            setWanStatus(null);
+            setWanStatus(await api("wan_key_status"));
+          })}>检查配置状态</Button>
+        </div>
+        <p className="muted">仅在本机检查密钥来源与格式。</p>
+        {wanStatus && <p role="status">{wanStatus.source}{wanStatus.source !== "未配置" && (wanStatus.valid ? " · 格式正确" : " · 格式有误")}</p>}
+      </CardContent></Card>
       <Card>
         <CardContent>
           <h2>生成服务</h2>
@@ -2481,6 +2545,9 @@ function AgentPanel({ hidden }: any) {
             ? `下条消息作用于：${p.name} · 已选 ${selected.length} 组`
             : "尚未选择项目"}
       </div>
+      {!globalScope && !["groups", "projects"].includes(page) && <p className="agent-project-hint">
+        创作助手用于旧剧项目的拆解和图片组处理。请在「导入与拆解」选择旧剧项目，或在「图片组总览」勾选素材。当前页面的制作单、后期和分发任务请使用页面内的操作。
+      </p>}
       {agent.busy && !globalScope && agent.active_project_id !== p?.id && (
         <p className="agent-project-hint">
           当前浏览：{p?.name}

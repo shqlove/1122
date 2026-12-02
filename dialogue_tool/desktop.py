@@ -6,6 +6,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -202,6 +204,65 @@ class DesktopAPI(WorkbenchMixin):
     def qc_import_upscaled(self, target_id):
         path = self._choose_qc_video()
         return self.register_upscaled_video(target_id, path) if path else None
+
+    def _choose_wink_dir(self):
+        import webview
+        picked = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        return Path(picked[0]).resolve(strict=True) if picked else None
+
+    def _open_wink_dir(self, directory):
+        if os.name == 'nt':
+            os.startfile(directory)
+        else:
+            subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', str(directory)])
+
+    def qc_batch_export_for_upscale(self, target_ids):
+        if (not isinstance(target_ids, list) or not 1 <= len(target_ids) <= 100
+                or any(not isinstance(k, str) for k in target_ids) or len(set(target_ids)) != len(target_ids)):
+            raise ValueError('请选择 1–100 条不同的视频')
+        qc = self._qc()
+        known = {i['id']: i for i in self.workbench_library()['items']}
+        targets, pending = [], []
+        for key in target_ids:
+            if key not in known:
+                raise ValueError('找不到所选视频，请刷新原片库')
+            target = qc.target(known[key])
+            title = target.get('project_name') or key
+            if not target['has_audio']:
+                raise ValueError(f'{title} 缺少有效音轨')
+            if qc.record(target)['status'] != 'approved':
+                pending.append(title)
+            targets.append(target)
+        if pending and not self._window.create_confirmation_dialog(
+                '部分视频尚未通过质检', f'有 {len(pending)} 条尚未标记质检通过：' + '、'.join(pending) + '。仍要导出去 Wink 吗？'):
+            return None
+        directory = self._choose_wink_dir()
+        if directory:
+            manifest = qc.export_for_upscale(targets, directory)
+            result = {'count': len(manifest['items']), 'directory': str(directory)}
+            try:
+                self._open_wink_dir(directory)
+            except OSError:
+                result['message'] = '请手动打开导出目录'
+            return result
+
+    def qc_batch_import_upscaled_dir(self):
+        directory = self._choose_wink_dir()
+        if directory:
+            qc = self._qc()
+            lock_dir = qc.folder / 'upscale-imports'
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            with workflow_lock(lock_dir):
+                return qc.import_upscaled_dir(directory, self.workbench_library()['items'])
+
+    def wan_key_status(self):
+        from .wan_video import key_status
+        return key_status(self._service.config)
+
+    def wan_save_key(self, key):
+        from .wan_video import save_key
+        save_key(key)
+        return self.wan_key_status()
 
     def scene_state(self):
         store = self._scene_store()
