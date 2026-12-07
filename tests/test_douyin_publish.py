@@ -38,11 +38,17 @@ def session(tmp_path, monkeypatch):
         if action == "screenFile":
             image = Image.new("RGB", (200, 450), "white")
             draw = ImageDraw.Draw(image)
-            if fake.scene in {"publish", "share", "share_red"}:
+            if fake.scene in {"publish", "share", "share_red", "share_other"}:
                 draw.rectangle((38, 40, 160, 130), fill=fake.cover)
                 if fake.scene == "publish":
                     draw.rounded_rectangle((102, 412, 196, 439), radius=8, fill="#ff2852")
                 else:
+                    if fake.scene == "share_other":
+                        # Two equal patches replace the gray cover without changing its mean.
+                        draw.rectangle((46, 50, 95, 119), fill="#404040")
+                        draw.rectangle((96, 50, 145, 119), fill="#c0c0c0")
+                    top = image.crop((0, 0, image.width, 230))
+                    image.paste(top.point(lambda p: round(p * .65)), (0, 0))
                     draw.rectangle((0, 230, 200, 449), fill="#dddddd")
                     draw.rectangle((40, 359, 60, 380), fill="red" if fake.scene == "share_red" else "white")
             elif fake.scene == "info":
@@ -377,8 +383,9 @@ def test_confirmed_plan_input_and_mode_specific_result(session, mode, outcome, m
         assert match["status"] == outcome
 
 
-def test_share_menu_draft_checks_cover_target_and_current_panel(session):
+def test_share_menu_draft_checks_dimmed_cover_target_and_current_panel(session):
     publisher, fake = session
+    fake.cover = "#808080"
     batch = _final_page(publisher, {"publish_mode": "draft"})
     plan = publisher._load(batch)["rows"][0]["publish_plan"]
     try:
@@ -399,12 +406,14 @@ def test_share_menu_draft_checks_cover_target_and_current_panel(session):
         fake.scene = "share_red"
         with pytest.raises(ValueError, match="存草稿"):
             submit(_observation(publisher, batch))
-        fake.scene = "share"
-        old_cover, fake.cover = fake.cover, "black"
+        fake.scene = "share_other"
         with pytest.raises(ValueError, match="截图不同"):
             submit(_observation(publisher, batch))
-        fake.cover = old_cover
+        fake.scene = "share"
         observed = _observation(publisher, batch)
+        fake.scene = "share_other"
+        with pytest.raises(ValueError, match="已变化"):
+            submit(observed)
         fake.scene = "publish"
         with pytest.raises(ValueError, match="已变化"):
             submit(observed)

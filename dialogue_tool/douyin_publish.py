@@ -54,6 +54,24 @@ def _matches_screen(prepared, current, regions=("cover", "settings", "actions"))
     return True
 
 
+def _matches_dimmed_screen(prepared, current, regions=("cover",)):
+    """Compare each region after compensating for the iOS share sheet's dimming."""
+    if not prepared or not current or prepared["size"] != current["size"]:
+        return False
+    for name in regions:
+        before = base64.b64decode(prepared.get(name, ""))
+        after = base64.b64decode(current.get(name, ""))
+        before_sum = sum(before)
+        if not before_sum or len(before) != len(after):
+            return False
+        ratio = sum(after) / before_sum
+        if not .35 <= ratio <= 1.05:
+            return False
+        if sum(abs(a * ratio - b) for a, b in zip(before, after)) > len(before) * 5:
+            return False
+    return True
+
+
 def _screen_regions(image):
     width, height = image.size
     regions = {"size": [width, height]}
@@ -1244,7 +1262,8 @@ class DouyinPublish:
                 if not footer_draft:
                     raise ValueError("提交位置不在底栏「存草稿」区域")
                 regions += ("draft_action",)
-            if not _matches_screen(row["armed_screen"], observation["screen"], regions):
+            matches_armed = _matches_dimmed_screen if share_panel else _matches_screen
+            if not matches_armed(row["armed_screen"], observation["screen"], regions):
                 raise ValueError("发布页与最终核对的截图不同，请重新检查")
             duplicate = self._duplicate(self.distribution._history(), row)
             if duplicate:
@@ -1265,7 +1284,7 @@ class DouyinPublish:
                 valid_button = _red_fraction(latest, x, y) < .10 and _red_action_at(latest, 75, y)
             else:
                 valid_button = _red_action_at(latest, x, y)
-            if not valid_button or not _matches_screen(row["armed_screen"], latest_screen, regions):
+            if not valid_button or not matches_armed(row["armed_screen"], latest_screen, regions):
                 raise ValueError("点击前发现发布页已变化，请重新检查")
             self._observations.pop(slot)
             row.update(status="submission_unknown", step="submitting", submitted=time.time(), updated=time.time(),
