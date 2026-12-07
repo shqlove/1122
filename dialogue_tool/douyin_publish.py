@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -71,11 +72,21 @@ def _screen_regions(image):
 
 
 _PHOTO_INFO_SIZE = (192, 96)
+UNLOCK_MESSAGE = "检测到手机已息屏或锁屏，请解锁手机停留在原选片页后重新点击确认发布"
+STEP_LABELS = {"preflight": "正在检查投屏", "usb_verified": "USB 哈希已核验", "checking_account": "核对抖音账号与已有作品",
+               "selecting_video": "正在核对选片", "ready": "选片已核对，等待确认", "entering_publish": "进入发布页",
+               "typing_copy": "填写并核对文案", "armed": "发布设置已核对", "submitting": "正在提交",
+               "verifying_post": "核验提交结果", "complete": "提交结果已登记"}
+
+
+def _screen_asleep(image):
+    sample = image.resize((32, 32))
+    return all(hi - lo <= 5 for lo, hi in sample.getextrema()) or max(hi for _, hi in sample.getextrema()) < 14
 
 
 def _photo_info_pixels(image):
     width, height = image.size
-    panel = image.crop((int(width * .025), int(height * .50), int(width * .975), int(height * .86)))
+    panel = image.crop((int(width * .025), int(height * .56), int(width * .975), int(height * .80)))
     return panel.convert("L").resize(_PHOTO_INFO_SIZE).tobytes()
 
 
@@ -87,8 +98,8 @@ def _matches_photo_info(prepared, image):
     # Keep the complete filename area in the comparison, excluding the playing preview above it.
     before = Image.frombytes("L", _PHOTO_INFO_SIZE, base64.b64decode(prepared["photo_info"]))
     current = Image.frombytes("L", _PHOTO_INFO_SIZE, _photo_info_pixels(image))
-    delta = ImageChops.difference(before, current).filter(ImageFilter.BoxBlur(3))
-    return delta.getextrema()[1] <= 4
+    delta = ImageChops.difference(before, current).filter(ImageFilter.BoxBlur(2))
+    return delta.getextrema()[1] <= 8
 
 
 def _red_action_at(image, x, y):
@@ -170,6 +181,24 @@ def _read_video(uid, filename):
         return _digest_video(afc, *matches[0])
 
 
+def _usb_position(row, *, verify_unique=False):
+    import tidevice
+    with closing(tidevice.Device(row["uid"]).sync) as afc:
+        afc.get_socket().settimeout(12)
+        entries = sorted(_video_entries(afc), key=lambda item: (item[1].st_mtime, item[0]), reverse=True)
+        matches = [(i, entry.st_size) for i, (_, entry) in enumerate(entries, 1)
+                   if entry.st_name.casefold() == row["filename"].casefold()]
+        if len(matches) != 1:
+            raise ValueError("USB 目标文件名无法唯一定位")
+        index, size = matches[0]
+        if verify_unique:
+            digests = [path for path, entry in entries if entry.st_size == size
+                       and _digest_video(afc, path, size)["media_sha256"] == row["media_sha256"]]
+            if len(digests) != 1 or Path(digests[0]).name.casefold() != row["filename"].casefold():
+                raise ValueError("USB 中无法按哈希唯一确认导入原片")
+        return {"total_videos": len(entries), "reverse_index": index, "size": size}
+
+
 class DouyinPublish:
     def __init__(self, workspace, *, postprocess_root=None, library=None):
         self.distribution = PhoneDistribution(workspace, postprocess_root=postprocess_root)
@@ -204,6 +233,9 @@ class DouyinPublish:
         return read_json(path)
 
     def _save(self, batch):
+        for row in batch["rows"]:
+            if row.get("step"):
+                row["step_label"] = STEP_LABELS.get(row["step"], row.get("step_label", ""))
         save_json(self._path(batch["id"]), batch)
 
     def _public(self, batch):
@@ -229,7 +261,7 @@ class DouyinPublish:
         return self._public(batch)
 
     def _invalidate_after_cleanup(self, batch):
-        if not batch or batch["mode"] != "prepare" or batch["status"] != "finished":
+        if not batch or batch["status"] != "finished":
             return
         ready = {(row["slot"], row["uid"]): row for row in batch["rows"] if row["status"] == "ready"}
         if not ready:
@@ -247,13 +279,13 @@ class DouyinPublish:
                 if opened and opened > (row.get("updated") or batch["created"]):
                     row.update(status="stale", detail="发布预检后这台手机执行了相册清理，请重新点击「抖音发布」检查选片。")
 
-    def _device_state(self):
+    def _device_state(self, **options):
         try:
             slots = self.distribution.bindings()
         except (OSError, ValueError) as exc:
             return {}, {}, f"无法读取效卫手机绑定。{exc}"
         try:
-            online = devices()
+            online = devices(**options)
             error = ""
         except Exception:
             online = {}
@@ -266,8 +298,52 @@ class DouyinPublish:
 
     def state(self):
         slots, online, error = self._device_state()
-        return {"phones": self._phones(slots, online), "batch": self._visible_batch(),
+        phones = self._phones(slots, online)
+        receipt = self._latest_distribution()
+        targets = [{"slot": p["slot"], "uid": slots[p["slot"]], "status": "running"} for p in phones]
+        self._set_distribution_targets(targets, receipt)
+        for phone, target in zip(phones, targets):
+            phone["has_target"] = bool(target.get("target") and target["status"] == "running")
+        return {"phones": phones, "distribution_batch_id": receipt["id"] if receipt else None, "batch": self._visible_batch(),
                 "busy": analysis_running(self.root), "error": error}
+
+    def probe_screens(self):
+        deadline = time.monotonic() + 1
+        slots, online, error = self._device_state(timeout=1)
+        if error:
+            raise ValueError(error)
+        def probe(pair):
+            slot, uid = pair
+            result = dict(slot=slot, online=uid in online, ok=False, width=0, height=0, preview_url=None, message="手机离线")
+            if uid in online:
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ValueError("效卫设备查询超时，请重测投屏")
+                    image = self._capture(online[uid]["serial"], timeout=remaining)
+                    ok = min(image.size) >= 32 and not _screen_asleep(image)
+                    result.update(ok=ok, width=image.width, height=image.height, message="截图正常" if ok else "截图过小或近似纯色，请检查解锁状态")
+                    image.thumbnail((160, 280))
+                    buf = io.BytesIO()
+                    image.save(buf, "JPEG")
+                    result["preview_url"] = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+                except (OSError, ValueError) as exc:
+                    result["message"] = str(exc)
+            return result
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(probe, sorted(slots.items())))
+
+    def preview_path(self, batch_id, slot, kind):
+        if slot not in ("01", "02") or kind not in ("prepared", "cover"):
+            raise ValueError("预览类型或手机编号无效")
+        batch = self._load(batch_id)
+        row = next((r for r in batch["rows"] if r["slot"] == slot), None)
+        if batch["mode"] == "cleanup" or row is None:
+            raise ValueError("这台手机不在发布批次中")
+        if not row.get(f"has_{kind}_preview"):
+            return None
+        path = self._path(batch_id).with_name(f"{batch_id}-slot{slot}-{kind}.jpg")
+        return path if path.is_file() and not path.is_symlink() and path.resolve().parent == self.root.resolve() / "batches" else None
 
     def cleanup_state(self):
         slots, online, error = self._device_state()
@@ -335,7 +411,7 @@ class DouyinPublish:
             self._acquire()
             try:
                 self._recover_abandoned()
-                rows = [{"slot": slot, "uid": bound[slot], "status": "running", "detail": "待检查",
+                rows = [{"slot": slot, "uid": bound[slot], "status": "running", "step": "preflight", "detail": "待检查",
                          "account": "", "video": ""} for slot in sorted(set(slots))]
                 try:
                     online = devices()
@@ -349,14 +425,18 @@ class DouyinPublish:
                         row.update(status="blocked", detail=unavailable, updated=time.time())
                 receipt = self._latest_distribution()
                 self._set_distribution_targets(rows, receipt)
+                batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
+                         "distribution_batch_id": receipt["id"] if receipt else None,
+                         "slots": [row["slot"] for row in rows], "rows": rows}
+                self._save(batch)
                 for row in rows:
                     if row["status"] == "running":
                         self._preflight_screen(row, online[row["uid"]]["serial"])
                         if row["status"] == "running" and row.get("target"):
                             self._preverify(row)
-                batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
-                         "distribution_batch_id": receipt["id"] if receipt else None,
-                         "slots": [row["slot"] for row in rows], "rows": rows}
+                        if row.get("usb_preverified"):
+                            row["step"] = "usb_verified"
+                        self._save(batch)
                 if all(row["status"] != "running" for row in rows):
                     self._finish(batch, "")
                 self._save(batch)
@@ -434,7 +514,8 @@ class DouyinPublish:
             try:
                 self._recover_abandoned()
                 batch = self._latest()
-                if not batch or batch["id"] != batch_id or batch["mode"] != "prepare" or batch["status"] != "finished":
+                retry = batch and batch.get("confirmable") and batch["mode"] == "publish"
+                if not batch or batch["id"] != batch_id or (batch["mode"] != "prepare" and not retry) or batch["status"] != "finished":
                     raise ValueError("请确认最新一批已完成的预检查结果")
                 receipt = self._latest_distribution()
                 if "distribution_batch_id" in batch and batch["distribution_batch_id"] != (receipt["id"] if receipt else None):
@@ -458,6 +539,15 @@ class DouyinPublish:
                 if not ready:
                     self._save(batch)
                     raise ValueError("本批次没有通过预检查的手机")
+                for row in ready:
+                    if _screen_asleep(self._capture(self._target(row)[0])):
+                        row.update(detail=UNLOCK_MESSAGE)
+                        self._save(batch)
+                        raise ValueError(f'{row["slot"]} 号：{UNLOCK_MESSAGE}')
+                for row in ready:
+                    row.pop("awaiting_unlock", None)
+                    row["step"] = "entering_publish"
+                batch.pop("confirmable", None)
                 batch.update(mode="publish", status="running", slots=[row["slot"] for row in ready], confirmed_at=time.time(),
                              delete_after_publish=False)
                 self._save(batch)
@@ -469,7 +559,9 @@ class DouyinPublish:
 
     def _finish(self, batch, message, *, status="finished"):
         for row in batch["rows"]:
-            if (row["status"] in {"running", "preparing_publish", "armed"}
+            if row.get("awaiting_unlock") and row["status"] == "ready":
+                batch["confirmable"] = True
+            elif (row["status"] in {"running", "preparing_publish", "armed"}
                     or batch["mode"] == "publish" and row["status"] == "ready"):
                 row.update(status="blocked", detail=message or "流程结束前未完成核对")
             cleanup = row.get("cleanup_status")
@@ -500,17 +592,19 @@ class DouyinPublish:
             raise ValueError("手机离线，请重新连接并解锁")
         return (target["serial"], target.get("connectTime"))
 
-    def _capture(self, serial):
+    def _capture(self, serial, *, timeout=None):
         # Inherit the workspace ACL. The separately running Xiaowei process
         # writes the screenshot and the workbench must be able to reopen it.
         directory = self.root.resolve() / ("capture-" + uuid.uuid4().hex[:12])
         directory.mkdir()
         try:
+            deadline = time.monotonic() + timeout if timeout is not None else None
             try:
-                request("screenFile", devices=serial, data={"savePath": str(directory)})
+                options = {"timeout": timeout} if timeout is not None else {}
+                request("screenFile", devices=serial, data={"savePath": str(directory)}, **options)
             except Exception as exc:
                 raise ValueError(f"效卫截图请求失败，请检查客户端和 Open API。{exc}") from exc
-            deadline = time.monotonic() + CAPTURE_FILE_TIMEOUT
+            deadline = deadline or time.monotonic() + CAPTURE_FILE_TIMEOUT
             saw_file = False
             while time.monotonic() < deadline:
                 for path in directory.iterdir():
@@ -520,14 +614,15 @@ class DouyinPublish:
                     try:
                         with Image.open(path) as source:
                             image = source.convert("RGB")
-                        image.thumbnail((640, 1160))
+                        if timeout is None:
+                            image.thumbnail((640, 1160))
                         return image
                     except (OSError, SyntaxError, Image.DecompressionBombError):
                         continue
                 time.sleep(.15)
             if saw_file:
                 raise ValueError("画面异常：效卫已写出截图文件，但无法解码，请检查客户端自带截图")
-            raise ValueError(f"效卫已接受 screenFile，但 {CAPTURE_FILE_TIMEOUT} 秒内未返回截图文件。"
+            raise ValueError(f"效卫已接受 screenFile，但 {timeout or CAPTURE_FILE_TIMEOUT:g} 秒内未返回截图文件。"
                              "请在效卫中核对「截图到电脑」，必要时重新连接投屏")
         finally:
             try:
@@ -564,6 +659,10 @@ class DouyinPublish:
             target = self._target(row)
             image = self._capture(target[0])
             identifier = uuid.uuid4().hex
+            if batch["mode"] == "publish" and row["status"] == "ready" and _screen_asleep(image):
+                row.update(awaiting_unlock=True, detail=UNLOCK_MESSAGE, step="ready")
+                self._save(batch)
+                return {"status": "ready", "awaiting_unlock": True, "detail": UNLOCK_MESSAGE}
             self._observations[slot] = {"id": identifier, "time": time.monotonic(), "target": target,
                                         "screen": _screen_regions(image), "image": image}
             out = io.BytesIO()
@@ -584,6 +683,7 @@ class DouyinPublish:
             self._observations.pop(slot, None)
             request("startApp", devices=target[0], data={"app": APPS[app]})
             row["detail"] = "正在核对系统相册中的视频" if app == "photos" else "正在核对抖音账号和选片"
+            row["step"] = "selecting_video" if app == "photos" else "checking_account"
             self._save(batch)
             return {"opened": app}
 
@@ -604,7 +704,7 @@ class DouyinPublish:
             raise ValueError("画面已过期或设备连接变化，请先重新截图")
         return observation
 
-    def gesture(self, batch_id, slot, observation_id, kind, x=None, y=None):
+    def gesture(self, batch_id, slot, observation_id, kind, x=None, y=None, selecting_video=False):
         with self._mutex:
             batch, row = self._active(batch_id, slot)
             cleanup = row.get("cleanup_status") if self._cleanup_allowed(batch, row) else None
@@ -684,14 +784,22 @@ class DouyinPublish:
                 raise ValueError("删除确认已发出，请查看结果，切勿重复操作")
             self._observations.pop(slot)
             request("pointerEvent", devices=target[0], data=data)
+            if batch["mode"] == "prepare" and kind == "tap" and selecting_video:
+                row["step"] = "selecting_video"
+                self._save(batch)
             return {"processed": kind}
 
-    def resume_prepared(self, batch_id, slot, observation_id):
+    def resume_prepared(self, batch_id, slot, observation_id, locked=False):
         with self._mutex:
             batch, row = self._active(batch_id, slot)
             if batch["mode"] != "publish" or row["status"] != "ready":
                 raise ValueError("仅可继续经过用户确认的预检查结果")
             observation = self._observation(slot, observation_id, self._target(row))
+            if locked is True or _screen_asleep(observation["image"]):
+                row.update(awaiting_unlock=True, detail=UNLOCK_MESSAGE, step="ready")
+                self._observations.pop(slot)
+                self._save(batch)
+                return {"status": "ready", "awaiting_unlock": True, "detail": UNLOCK_MESSAGE}
             if not _matches_screen(row["prepared_screen"], observation["screen"],
                                    ("cover", "settings", "actions", "picker_tile", "picker_selection")):
                 raise ValueError("当前选片页与已核对的截图不同，请重新检查")
@@ -719,6 +827,7 @@ class DouyinPublish:
             request("pointerEvent", devices=target[0], data={"type": "10", "x": str(x), "y": str(y)})
             time.sleep(.2)
             row["pending_text"] = text
+            row["step"] = "typing_copy"
             self._save(batch)
             request("inputText", devices=target[0], data={"content": text})
             return {"typed": text}
@@ -886,6 +995,7 @@ class DouyinPublish:
             target = self._target(row)
             if dcim_filename is None:
                 self._media_candidates.pop(slot, None)
+                self._prepare_images.pop(slot, None)
                 try:
                     file = _read_video(row["uid"], filename)
                 except _UnknownVideoName:
@@ -901,7 +1011,7 @@ class DouyinPublish:
                     else:
                         candidates, images = self._candidate_matches(row["uid"])
                     self._media_candidates[slot] = (target, filename.strip().casefold(),
-                                                    {item["filename"].casefold(): item for item in candidates})
+                                                    {item["filename"].casefold(): item for item in candidates}, images)
                     return {"needs_visual_match": True, "filename": filename, "candidates": candidates, "images": images}
                 file.update(self._source(file))
             else:
@@ -915,13 +1025,23 @@ class DouyinPublish:
                     raise ValueError("候选视频已变化，请重新核对")
                 file.update(source=candidate["source"], generated=candidate["generated"],
                             duration_seconds=candidate["duration_seconds"])
+                self._prepare_images[slot] = [im for im in offered[3] if im.get("filename") == file["filename"]]
                 self._media_candidates.pop(slot)
             self._check_assigned_media(row, file["filename"], file["media_sha256"])
+            if not self._prepare_images.get(slot) and file.get("source"):
+                for path in self._video_sources().get(file["size"], []):
+                    if path.name == file["source"] and file_digest(path) == file["media_sha256"]:
+                        try:
+                            file["duration_seconds"], self._prepare_images[slot] = self._media_previews(path, file["filename"], settings())
+                        except (OSError, ValueError, ProviderError):
+                            pass
+                        break
             row.update(filename=file["filename"], media_sha256=file["media_sha256"],
                        source_sha256=(row.get("target") or {}).get("source_sha256") or
                                      self.distribution._history().source_for(file["media_sha256"]),
                        album_filename=filename.strip(), video=file["filename"],
                        source=file["source"], generated=file["generated"],
+                       step="usb_verified", duration_seconds=file.get("duration_seconds") or row.get("duration_seconds"),
                        detail="已回读相册视频，正在核对选片")
             self._save(batch)
             return file
@@ -982,7 +1102,7 @@ class DouyinPublish:
         return detail
 
     def record(self, batch_id, slot, status, detail, account="", video="", media_sha256="", observation_id="",
-               observed_plan=None):
+               observed_plan=None, cover_box=None):
         with self._mutex:
             batch, row = self._active(batch_id, slot)
             plan = row.get("publish_plan") or {}
@@ -1002,6 +1122,28 @@ class DouyinPublish:
                     self._save(batch)
                     raise ValueError(detail)
                 row.update(account=account.strip(), video=video.strip(), prepared_screen=observation["screen"])
+                prepared = observation["image"].copy()
+                prepared.thumbnail((320, 560))
+                folder = self._path(batch_id).parent
+                prepared.save(folder / f"{batch_id}-slot{slot}-prepared.jpg", "JPEG", quality=85)
+                row["has_prepared_preview"] = True
+                frames = self._prepare_images.get(slot, [])
+                first = next((frame for frame in frames if frame.get("seconds") == 0 and frame.get("image_url")), None)
+                if first:
+                    with Image.open(io.BytesIO(base64.b64decode(first["image_url"].split(",", 1)[1]))) as cover:
+                        cover.convert("RGB").save(folder / f"{batch_id}-slot{slot}-cover.jpg", "JPEG")
+                    row["has_cover_preview"] = True
+                elif cover_box is not None:
+                    if not isinstance(cover_box, list) or len(cover_box) != 4:
+                        raise ValueError("请选择唯一已选视频的缩略图区域")
+                    left, top = self._coordinates(*cover_box[:2])
+                    right, bottom = self._coordinates(*cover_box[2:])
+                    image = observation["image"]
+                    box = (int(left*image.width/100), int(top*image.height/100), int(right*image.width/100), int(bottom*image.height/100))
+                    if box[2]-box[0] < 4 or box[3]-box[1] < 4:
+                        raise ValueError("选片缩略图区域太小")
+                    image.crop(box).save(folder / f"{batch_id}-slot{slot}-cover.jpg", "JPEG")
+                    row.update(has_cover_preview=True, cover_from_picker=True)
             elif status == "armed":
                 if (batch["mode"] != "publish" or row["status"] != "preparing_publish" or row["next_taps"] != 2
                         or account.strip() != row["account"] or video.strip() != row["video"]
@@ -1038,6 +1180,10 @@ class DouyinPublish:
                 raise ValueError("无效的发布状态")
             self._observations.pop(slot, None)
             row.update(status=status, detail=detail.strip(), updated=time.time())
+            if status in ("ready", "armed"):
+                row["step"] = status
+            elif status in {"published", "reviewing", "draft_saved", "scheduled"}:
+                row["step"] = "complete"
             self._save(batch)
             return self._public(batch)
 
@@ -1076,10 +1222,12 @@ class DouyinPublish:
             if not valid_button or not _matches_screen(row["armed_screen"], _screen_regions(latest), regions):
                 raise ValueError("点击前发现发布页已变化，请重新检查")
             self._observations.pop(slot)
-            row.update(status="submission_unknown", submitted=time.time(), updated=time.time(),
+            row.update(status="submission_unknown", step="submitting", submitted=time.time(), updated=time.time(),
                        detail="已尝试提交，请核对抖音结果。切勿重复点击")
             self._save(batch)
             request("pointerEvent", devices=target[0], data={"type": "10", "x": str(x), "y": str(y)})
+            row["step"] = "verifying_post"
+            self._save(batch)
             return {"status": "submission_unknown", "detail": "请截图核对抖音实际发布状态"}
 
     def _cleanup_candidates(self, slots, online):
@@ -1119,6 +1267,8 @@ class DouyinPublish:
                     reason = "此前已发送删除，结果待核对"
                 elif attempted.get(identity) == "deleted":
                     reason = "此前已确认从相册删除"
+                elif not row.get("album_filename") and len(known_aliases) > 1:
+                    reason = "原片存在多个相册显示名，无法唯一核对"
                 elif slots.get(slot) != uid:
                     reason = "原手机绑定已变化"
                 elif uid not in online:
@@ -1134,6 +1284,7 @@ class DouyinPublish:
                     "id": candidate_id, "slot": slot, "account": row.get("account") or "",
                     "video": row.get("video") or row["filename"], "source": row.get("source") or "",
                     "album_filename": album_filename,
+                    "unrecorded_alias": not row.get("album_filename") and not known_aliases,
                     "published_at": row.get("updated") or row.get("submitted") or batch["created"],
                     "online": slots.get(slot) == uid and uid in online,
                     "available": not reason, "reason": reason,
@@ -1177,8 +1328,9 @@ class DouyinPublish:
                         raise ValueError("同一手机每批只能清理一条原片，请分批选择")
                     selected_slots.add(candidate["slot"])
                     row = {key: published[key] for key in ("uid", "filename", "media_sha256")}
+                    row["require_visual_match"] = bool(candidate["unrecorded_alias"] and published.get("usb_preverified"))
                     row.update({key: candidate[key] for key in ("slot", "account", "video", "source",
-                                                                 "album_filename", "published_at")})
+                                                                 "album_filename", "published_at", "unrecorded_alias")})
                     row.update(candidate_id=identifier, status="published", detail="对应作品已核验发布",
                                cleanup_status="waiting", cleanup_detail="等待核对手机相册原片", cleanup_opened_at=None)
                     rows.append(row)
@@ -1252,22 +1404,44 @@ class DouyinPublish:
                        cleanup_opened_at=time.time())
             self._save(batch)
             request("startApp", devices=target[0], data={"app": APPS["photos"]})
-            return {"cleanup_status": row["cleanup_status"], **self._cleanup_preview(row)}
+            try:
+                position = _usb_position(row)
+            except (ImportError, OSError, ValueError) as exc:
+                position = {"position_message": str(exc)}
+            preview = self._cleanup_preview(row, position.get("size"))
+            row["reference_duration"] = preview.get("duration_seconds") if len(preview.get("images", [])) == 2 else None
+            self._save(batch)
+            return {"cleanup_status": row["cleanup_status"], "unrecorded_alias": row.get("unrecorded_alias", False),
+                    "require_visual_match": row.get("require_visual_match", False), **position, **preview}
 
-    def _cleanup_preview(self, row):
+    def _cleanup_preview(self, row, size=None):
         digest = row["media_sha256"]
         jobs = self.distribution.jobs()
         original_job = jobs.get(f'{row["uid"]}:{digest}')
-        if not original_job or not original_job.get("path"):
-            return {}
-        path = Path(original_job["path"])
-        try:
-            if not path.is_file() or file_digest(path) != digest:
-                return {}
-            duration, images = self._media_previews(path, row["filename"], settings())
-        except (OSError, ValueError, ProviderError):
-            return {}
-        return {"duration_seconds": duration, "images": images}
+        def candidates():
+            if original_job and original_job.get("path"):
+                yield Path(original_job["path"])
+            if row.get("source") and Path(row["source"]).is_absolute():
+                yield Path(row["source"])
+            if self._library:
+                for item in self._library()["items"]:
+                    if item.get("output_sha256") == digest and item.get("path"):
+                        yield Path(item["path"])
+            if size:
+                yield from self._video_sources().get(size, [])
+
+        seen = set()
+        for path in candidates():
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                if path.is_file() and file_digest(path) == digest:
+                    duration, images = self._media_previews(path, row["filename"], settings())
+                    return {"duration_seconds": duration, "images": images}
+            except (OSError, ValueError, ProviderError):
+                continue
+        return {}
 
     @staticmethod
     def _recheck_cleanup_media(row):
@@ -1275,15 +1449,28 @@ class DouyinPublish:
         if file["media_sha256"] != row["media_sha256"]:
             raise ValueError("USB 视频与本次发布时的哈希不同，已保留原片")
 
-    def cleanup_verify(self, batch_id, slot, filename, observation_id):
+    def cleanup_verify(self, batch_id, slot, filename, observation_id, frames_match=False, duration_seconds=None):
         with self._mutex:
             batch, row = self._cleanup(batch_id, slot, "checking")
             original = _album_name(row["album_filename"])
-            if not original or _album_name(filename) != original:
-                raise ValueError("相册文件名与本次发布的原片不同，请勿删除其他视频")
+            alias = _album_name(filename) != original
+            if alias or row.get("require_visual_match"):
+                if (not row.get("unrecorded_alias") or (alias and not _IMPORT_NAME.fullmatch(filename))
+                        or frames_match is not True or not row.get("reference_duration")
+                        or type(duration_seconds) not in (float, int) or not math.isfinite(duration_seconds)
+                        or abs(duration_seconds - row["reference_duration"]) >= 1):
+                    raise ValueError("相册文件名与本次发布的原片不同，需唯一匹配两张参考帧、时长及 USB 哈希")
+                for previous in self._batches():
+                    for other in previous["rows"]:
+                        if (other.get("uid") == row["uid"] and other.get("media_sha256") != row["media_sha256"]
+                                and other.get("album_filename") and _album_name(other["album_filename"]) == _album_name(filename)):
+                            raise ValueError("相册导入名与其他原片的记录冲突")
+                _usb_position(row, verify_unique=True)
             target = self._target(row)
             observation = self._observation(slot, observation_id, target)
             self._recheck_cleanup_media(row)
+            if alias:
+                row["album_filename"] = filename
             self._observations.pop(slot)
             info_screen = {**observation["screen"],
                            "photo_info": base64.b64encode(_photo_info_pixels(observation["image"])).decode()}

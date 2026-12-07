@@ -4,10 +4,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "./lib/api";
+import { PublishQueue } from "./PublishQueue";
 
 type Mode = "prepare" | "publish";
-type Phone = { slot: string; suffix: string; online: boolean };
+type Phone = { slot: string; suffix: string; online: boolean; has_target: boolean };
+type Probe = {slot:string; online:boolean; ok:boolean; width:number; height:number; preview_url?:string; message:string};
 type Result = {
+  step?:string; step_label?:string; generated?:boolean; has_cover_preview?:boolean; has_prepared_preview?:boolean; cover_from_picker?:boolean;
   publish_plan?: { title: string; caption: string; hashtags: string[]; publish_mode: "public" | "draft" | "scheduled"; schedule_at: string };
   slot: string; status: string; account?: string; video?: string; source?: string; detail?: string; updated?: number;
 };
@@ -15,7 +18,7 @@ type Batch = {
   id: string; mode: Mode; status: "running" | "finished" | "interrupted"; created: number; rows: Result[];
   confirmable?: boolean;
 };
-type PublishState = { phones: Phone[]; batch: Batch | null; error: string; busy?: boolean };
+type PublishState = { phones: Phone[]; batch: Batch | null; distribution_batch_id?:string; error: string; busy?: boolean };
 const modeLabels = {public: "公开发布", draft: "存草稿", scheduled: "定时发布"};
 
 const labels: Record<string, string> = {
@@ -35,7 +38,25 @@ const labels: Record<string, string> = {
   failed: "处理失败",
 };
 
-function PublishRow({ row }: { row: Result }) {
+const steps = ["preflight", "usb_verified", "checking_account", "selecting_video", "ready", "entering_publish", "typing_copy", "armed", "submitting", "verifying_post", "complete"];
+
+function PickerImages({id, row}: {id:string; row:Result}) {
+  const [urls, setUrls] = useState<(string|null)[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    setUrls([]); setError("");
+    Promise.all([row.has_cover_preview ? api("douyin_publish_preview", id, row.slot, "cover") : null,
+                 row.has_prepared_preview ? api("douyin_publish_preview", id, row.slot, "prepared") : null])
+      .then(result => {if (active) setUrls(result);}).catch(e => {if (active) setError(String(e));});
+    return () => {active=false;};
+  }, [id, row.slot, row.has_cover_preview, row.has_prepared_preview]);
+  return <div className="picker-images">{[row.cover_from_picker ? "已选视频缩略图" : "目标成片封面","手机选片页"].map((title,i) =>
+    <figure key={title}><figcaption>{title}</figcaption>{urls[i] ? <img src={urls[i]!} alt={title}/> : <small>暂无预览</small>}</figure>)}
+    {error && <small role="alert">{error}</small>}</div>;
+}
+
+function PublishRow({ row, batch }: { row: Result; batch:Batch }) {
   const plan = row.publish_plan;
   const isBlocked = ["blocked", "failed", "offline", "stale"].includes(row.status);
   const hasDetails = row.source || row.updated || (!isBlocked && (row.detail?.length ?? 0) > 45);
@@ -50,6 +71,8 @@ function PublishRow({ row }: { row: Result }) {
       title={row.detail}>{row.detail}</span>}
   </span>;
   return <li className="min-w-0 py-2">
+    {row.step && row.step_label && <div className="row"><progress aria-label={row.slot+" 号发布步骤"} max={steps.length}
+      value={steps.indexOf(row.step)+1}/><small>{row.step_label}</small></div>}
     {hasDetails ? <details className="group min-w-0">
       <summary className="flex min-w-0 cursor-pointer list-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
         {summary}
@@ -64,6 +87,9 @@ function PublishRow({ row }: { row: Result }) {
         </time>}
       </div>
     </details> : summary}
+    {row.status === "ready" && batch.status === "finished" && <>
+      <PickerImages id={batch.id} row={row}/>
+      <p className="text-xs">{row.generated ? "需声明内容由 AI 生成" : "无 AI 生成标记"}{!plan && " · 立即公开 · 文案留空"}</p></>}
     {plan && <p className="text-xs break-all">
       {modeLabels[plan.publish_mode]} {plan.schedule_at}
       {plan.title && ` · 标题 ${plan.title}`}{plan.caption && ` · 文案 ${plan.caption}`}{plan.hashtags.length > 0 && ` · ${plan.hashtags.join(" ")}`}
@@ -78,6 +104,18 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   const [actionError, setActionError] = useState("");
   const [refreshError, setRefreshError] = useState("");
   const [starting, setStarting] = useState(false);
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probes, setProbes] = useState<Probe[]>([]);
+  const [selection, setSelection] = useState<{key:string; slots:string[]} | null>(null);
+  const [muted, setMuted] = useState(() => {try {return localStorage.getItem("douyin-preflight-muted") === "1";} catch {return false;}});
+  const audio = useRef<AudioContext | null>(null);
+  const previous = useRef<{id:string; status:string} | null>(null);
+  const announced = useRef("");
+  function enableAudio() {
+    try {audio.current ??= new AudioContext(); void audio.current.resume().catch(() => {});} catch {}
+  }
+  useEffect(() => () => {void audio.current?.close().catch(() => {}); audio.current=null;}, []);
   const [awaitingCleanupState, setAwaitingCleanupState] = useState(false);
   const [openReportId, setOpenReportId] = useState<string | null>(null);
   const startingRef = useRef(false);
@@ -109,7 +147,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   const batch = state?.batch;
   const publishRunning = batch?.status === "running";
   const phoneBusy = !!state?.busy;
-  const ownBusy = starting || publishRunning;
+  const ownBusy = starting || queueBusy || probeBusy || publishRunning;
   useEffect(() => { onOwnBusy?.(ownBusy); }, [onOwnBusy, ownBusy]);
 
   useEffect(() => {
@@ -124,7 +162,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   }, [connected, peerBusy, awaitingCleanupState, refresh]);
 
   useEffect(() => {
-    if (!(publishRunning || phoneBusy)) return;
+    if (!(starting || publishRunning || phoneBusy)) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
@@ -138,16 +176,29 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
       active = false;
       clearTimeout(timer);
     };
-  }, [publishRunning, phoneBusy, refresh]);
+  }, [starting, publishRunning, phoneBusy, refresh]);
 
   const phones = state?.phones ?? [];
+  const selectionKey = JSON.stringify([state?.distribution_batch_id, phones.map(p=>[p.slot,p.online,p.has_target])]);
+  const selected = selection?.key === selectionKey ? selection.slots : phones.filter(p=>p.online && p.has_target).map(p=>p.slot);
   const onlineCount = phones.filter(phone => phone.online).length;
   const ready = batch?.rows.filter(row => row.status === "ready") ?? [];
   const readyCount = ready.length;
   const modes = new Set(ready.map(row => row.publish_plan?.publish_mode ?? "public"));
   const confirmAction = modes.size === 1 ? modeLabels[ready[0].publish_plan?.publish_mode ?? "public"] : "按清单执行";
   const busy = ownBusy || phoneBusy || peerBusy || awaitingCleanupState;
-  const canConfirm = batch?.mode === "prepare" && batch.status === "finished" && batch.confirmable !== false && readyCount > 0;
+  const canConfirm = batch?.status === "finished" && (batch.mode === "prepare" || batch.confirmable === true) && batch.confirmable !== false && readyCount > 0;
+  useEffect(() => {
+    if (batch?.mode === "prepare" && previous.current?.id === batch.id && previous.current.status === "running"
+      && canConfirm && batch.id !== announced.current && !muted && audio.current?.state === "running") {
+      announced.current = batch.id;
+      const ctx=audio.current, tone=ctx.createOscillator(), gain=ctx.createGain();
+      tone.frequency.value=740; gain.gain.setValueAtTime(.06,ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+.18);
+      tone.connect(gain); gain.connect(ctx.destination); tone.start(); tone.stop(ctx.currentTime+.18);
+    }
+    previous.current = batch ? {id:batch.id,status:batch.status} : null;
+  }, [batch, canConfirm, muted]);
   const reportOpen = !!batch && (publishRunning || openReportId === batch.id);
   async function run(action: () => Promise<Batch>) {
     if (!connected || busy || startingRef.current) return;
@@ -157,6 +208,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
     setActionError("");
     try {
       const started = await action();
+      if (started.mode === "prepare" && started.status === "running") previous.current = {id:started.id,status:"running"};
       setOpenReportId(started.id);
     } catch (e) {
       setActionError(String(e));
@@ -169,9 +221,10 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
 
   const error = actionError || refreshError || state?.error;
   return <div className="grid min-w-0 grid-cols-1 gap-3">
+    <PublishQueue connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={async()=>{setSelection(null); await refresh();}}/>
     <Card>
       <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
-        <Button size="sm" disabled={!connected || busy} onClick={() => void run(() => api("douyin_publish_start"))}>
+        <Button size="sm" disabled={!connected || busy || !selected.length} onClick={() => {if (!muted) enableAudio(); void run(() => api("douyin_publish_start", selected));}}>
           抖音发布
         </Button>
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
@@ -179,7 +232,9 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
           {!state && !error && connected && <span role="status" className="muted text-xs">正在读取已绑定的手机…</span>}
           {!!phones.length && <ul className="flex flex-wrap gap-1" aria-label="已绑定的手机">
             {phones.map(phone => <li key={phone.slot} title={`iPhone 尾号 ${phone.suffix}`}>
-              <Badge variant={phone.online ? "secondary" : "outline"}>{phone.slot} 号 · {phone.online ? "在线" : "离线"}</Badge>
+              <label><input type="checkbox" aria-label={"选择 "+phone.slot+" 号发布"} checked={selected.includes(phone.slot)}
+                disabled={!phone.online || busy} onChange={e => setSelection({key:selectionKey,slots:e.target.checked ? [...selected,phone.slot] : selected.filter(s=>s!==phone.slot)})}/>
+                {phone.slot} 号 · {phone.online ? "在线" : "离线"}</label>
             </li>)}
           </ul>}
         </div>
@@ -187,6 +242,15 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
         {(peerBusy || phoneBusy) && !publishRunning && <Badge variant="outline" role="status">手机操作进行中</Badge>}
         {state && <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新设备" disabled={busy}
           onClick={() => void refresh()}><RefreshCw aria-hidden="true" /></Button>}
+        <Button size="sm" variant="outline" disabled={!connected || busy} onClick={async()=>{
+          setProbeBusy(true); setActionError(""); setProbes([]);
+          try {setProbes(await api("douyin_probe_screens"));} catch(e){setActionError(String(e));} finally {setProbeBusy(false);}
+        }}>测投屏截图</Button>
+        <label><input type="checkbox" checked={muted} onChange={e=>{setMuted(e.target.checked);
+          try {localStorage.setItem("douyin-preflight-muted", e.target.checked?"1":"0");} catch { /* Session setting still applies. */ }
+          if(!e.target.checked) enableAudio();}}/>预检提示音静音</label>
+        {probes.map(p=><figure key={p.slot}><figcaption>{p.slot} 号 · {p.message} {p.width>0 && p.width+"×"+p.height}</figcaption>
+          {p.preview_url && <img width={88} src={p.preview_url} alt={p.slot+" 号投屏截图"}/>}</figure>)}
         {error && <p className="notice error basis-full" role="alert">{error}</p>}
       </CardContent>
     </Card>
@@ -210,7 +274,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
           <div id={reportId} hidden={!reportOpen}>
             {reportOpen && <>
               <ul className="divide-y" aria-live="polite">
-                {batch?.rows.map(row => <PublishRow key={row.slot} row={row} />)}
+                {batch?.rows.map(row => <PublishRow key={row.slot} row={row} batch={batch} />)}
               </ul>
               {batch && canConfirm && <div className="flex flex-wrap items-center gap-2 border-t pt-2">
                 <Button size="sm" disabled={busy || !!refreshError}

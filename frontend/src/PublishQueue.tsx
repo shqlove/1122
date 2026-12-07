@@ -1,0 +1,68 @@
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { api } from "./lib/api";
+import { PublishPlanEditor, type PublishPlan } from "./PublishPlanEditor";
+
+type Entry = {id: string; media_id: string; file: string; publish_plan: PublishPlan};
+type Queue = {slots: Record<string, Entry[]>; notices: string[]};
+const slots = ["01", "02"];
+
+export function PublishQueue({connected, disabled, onBusy, onDispatch}: {
+  connected: boolean; disabled: boolean; onBusy: (busy: boolean) => void; onDispatch: () => Promise<void>
+}) {
+  const [queue, setQueue] = useState<Queue | null>(null);
+  const [error, setError] = useState("");
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const [editing, setEditing] = useState<{id:string; plan:PublishPlan} | null>(null);
+  const busy = useRef(false);
+  const revision = useRef(0);
+  async function refresh() {
+    const rev = ++revision.current;
+    try {
+      const next = await api("publish_queue_state");
+      if (rev === revision.current) {setQueue(next); setError("");}
+    } catch (e) {if (rev === revision.current) setError(String(e));}
+  }
+  useEffect(() => {if (connected) void refresh(); return () => {++revision.current;};}, [connected]);
+  async function run(action: () => Promise<Queue>, dispatched = false) {
+    if (busy.current || disabled) return;
+    busy.current = true; ++revision.current; onBusy(true); setError("");
+    try {
+      const next = await action();
+      setQueue(next); setEditing(null);
+      if (dispatched) await onDispatch();
+    } catch (e) {await refresh(); setError(String(e));}
+    finally {busy.current = false; onBusy(false);}
+  }
+  function move(slot: string, index: number, delta: number) {
+    const ids = queue!.slots[slot].map(row => row.id);
+    [ids[index], ids[index+delta]] = [ids[index+delta], ids[index]];
+    return run(() => api("publish_queue_reorder", slot, ids));
+  }
+  const selected = slots.filter(s => queue?.slots[s]?.length && !excluded.includes(s));
+  return <section className="queue-card" aria-label="待发排期队列">
+    <div className="row wrap"><strong>待发排期队列</strong>
+      {queue && slots.map(s => <label key={s}><input type="checkbox" aria-label={s+" 号队首参与分发"}
+        checked={selected.includes(s)} disabled={disabled || !queue.slots[s].length}
+        onChange={e => setExcluded(current => e.target.checked ? current.filter(n => n!==s) : [...current,s])}/>
+        {s} 号待发 {queue.slots[s].length} 条</label>)}
+      <Button size="sm" disabled={disabled || !!editing || !selected.length} onClick={() => run(() => api("publish_queue_dispatch_next", selected,
+        Object.fromEntries(selected.map(s => [s,queue!.slots[s][0].id]))), true)}>取出下一批并分发到手机</Button>
+      <Button size="sm" variant="ghost" disabled={disabled} onClick={refresh}>刷新队列</Button>
+    </div>
+    {error && <p className="notice error" role="alert">{error}</p>}
+    {queue?.notices.map((n,i) => <p key={i} role="status">{n}</p>)}
+    {queue && slots.some(s => queue.slots[s].length > 0) && <details><summary>管理队列与发布计划</summary>
+      <div className="queue-columns">{slots.map(s => <section key={s} aria-label={s+" 号队列"}><h4>{s} 号 iPhone</h4>
+        <ol>{queue.slots[s].map((entry,i,rows) => <li key={entry.id}><strong>{i+1}. {entry.file}</strong>
+          <div className="row wrap"><Button size="sm" variant="ghost" disabled={disabled || i===0} onClick={() => move(s,i,-1)}>上移</Button>
+            <Button size="sm" variant="ghost" disabled={disabled || i===rows.length-1} onClick={() => move(s,i,1)}>下移</Button>
+            <Button size="sm" variant="outline" disabled={disabled} onClick={() => setEditing({id:entry.id,plan:entry.publish_plan})}>编辑文案</Button>
+            <Button size="sm" variant="ghost" disabled={disabled} onClick={() => run(() => api("publish_queue_remove", entry.id))}>移出队列</Button></div>
+          {editing?.id === entry.id && <fieldset disabled={disabled}><PublishPlanEditor mediaId={entry.media_id} plan={editing.plan}
+            onChange={plan => setEditing({id:entry.id,plan})}/>
+            <Button size="sm" onClick={() => run(() => api("publish_queue_plan_save", entry.id, editing.plan))}>保存队列文案</Button>
+            <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>取消</Button></fieldset>}
+        </li>)}</ol></section>)}</div></details>}
+  </section>;
+}

@@ -6,17 +6,17 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .project_run import AnalysisBusy, analysis_lock
+from .project_run import AnalysisBusy, analysis_lock, workflow_lock
 from .projects import file_digest
 from .publish_plan import validate_plan
 from .publication_history import PublicationHistory, publication_message
 from .workbench import read_json, save_json
 
 
-def request(action, **params):
+def request(action, *, timeout=12, **params):
     from websocket import create_connection
 
-    with closing(create_connection("ws://127.0.0.1:33333/", timeout=12,
+    with closing(create_connection("ws://127.0.0.1:33333/", timeout=timeout,
                                    http_no_proxy=["127.0.0.1"])) as ws:
         ws.send(json.dumps({"action": action, **params}))
         result = json.loads(ws.recv())
@@ -25,9 +25,9 @@ def request(action, **params):
     return result.get("data")
 
 
-def devices():
+def devices(*, timeout=12):
     found = {}
-    for device in request("list"):
+    for device in request("list", timeout=timeout):
         uid = device.get("onlySerial")
         if uid and device.get("serial"):
             if uid in found:
@@ -114,7 +114,7 @@ class PhoneDistribution:
         except AnalysisBusy as exc:
             raise ValueError("另一项手机分发正在执行，请稍后刷新记录") from exc
 
-    def start(self, assignments, library, publish_plans=None):
+    def start(self, assignments, library, publish_plans=None, *, queue_heads=None):
         slots = self.bindings()
         if not isinstance(assignments, dict) or not assignments or not assignments.keys() <= slots.keys():
             raise ValueError("请选择 01 或 02 号手机以及对应成片")
@@ -140,6 +140,9 @@ class PhoneDistribution:
                         or path.suffix.lower() != ".mp4" or not path.is_file()):
                     raise ValueError("所选成片已移动或已移入回收站，请重新选择")
                 digest = file_digest(path)
+                head = queue_heads[slot] if queue_heads else None
+                if head and (head["sha256"] != digest or head["media_id"] != media_id):
+                    raise ValueError("队首成片内容已变化，请重新选择")
                 recorded_output = item.get("output_sha256")
                 source_sha256 = (item.get("source_sha256")
                                  if isinstance(recorded_output, str) and recorded_output.lower() == digest else None)
@@ -158,6 +161,13 @@ class PhoneDistribution:
                 else:
                     jobs[key]["path"] = str(path.resolve())
                     jobs[key]["file"] = path.name
+                if head:
+                    rows[-1]["queue_entry_id"] = head["id"]
+                    jobs[key]["queue_entry_id"] = head["id"]
+                    if jobs[key]["phase"] == "done":
+                        jobs[key]["phase"] = "verify"
+                else:
+                    jobs[key].pop("queue_entry_id", None)
                 if source_sha256:
                     jobs[key]["source_sha256"] = source_sha256
                 # A repeated distribution is a new instruction, even if USB already has these bytes.
@@ -169,6 +179,110 @@ class PhoneDistribution:
             save_json(self.queue, jobs)
             batch_id = self._run_batch(jobs, rows, "分发", history=history)
             return [dict(jobs[row["job_id"]], batch_id=batch_id) for row in rows]
+
+    @contextmanager
+    def _edit_queue(self):
+        path = self.root / "publish-queue.json"
+        with workflow_lock(self.root):
+            queues = read_json(path) if path.exists() else {"01": [], "02": []}
+            notices = []
+            if any(queues.values()):
+                history = self._history()
+                delivered = {r["queue_entry_id"] for b in self.batches() for r in b["rows"]
+                             if r.get("queue_entry_id") and r.get("result") in {"uploaded", "found", "skipped_record"}}
+                for slot, rows in queues.items():
+                    remaining = []
+                    for entry in rows:
+                        previous = self._published(history, entry)
+                        if previous:
+                            notices.append(f'{slot} 号 {entry["file"]}：{publication_message(previous)}')
+                        elif entry["id"] in delivered:
+                            notices.append(f'{slot} 号 {entry["file"]} 已核验分发')
+                        else:
+                            remaining.append(entry)
+                    queues[slot] = remaining
+                if notices:
+                    save_json(path, queues)
+            yield queues, notices
+
+    def queue_state(self):
+        with self._edit_queue() as (queues, notices):
+            return {"slots": queues, "notices": notices}
+
+    def queue_add(self, entries, library):
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("请选择待入队成片")
+        with self._edit_queue() as (queues, notices):
+            history = self._history()
+            known = set()
+            for rows in queues.values():
+                for row in rows:
+                    known.update(history.identity(row["sha256"], row.get("source_sha256")))
+            for spec in entries:
+                if not isinstance(spec, dict) or spec.get("slot") not in queues:
+                    raise ValueError("请选择有效的目标手机")
+                item = library.get(spec.get("media_id"), {})
+                path = Path(item.get("path") or "")
+                if item.get("kind") != "post" or not item.get("available") or item.get("trashed") or not path.is_file() or path.suffix.lower() != ".mp4":
+                    raise ValueError("所选成片不可用，请刷新成片库")
+                digest = file_digest(path)
+                if item.get("output_sha256") and item["output_sha256"].lower() != digest:
+                    raise ValueError(f"{path.name} 内容已变化，请重新核对")
+                source = item.get("source_sha256") if item.get("output_sha256") else history.source_for(digest)
+                previous = history.find(digest, source, published_only=True)
+                if previous:
+                    raise ValueError(publication_message(previous))
+                identity = history.identity(digest, source)
+                if identity & known:
+                    raise ValueError(f"{path.name} 或同源版本已在队列")
+                known.update(identity)
+                queues[spec["slot"]].append(dict(id=uuid.uuid4().hex, media_id=spec["media_id"], file=path.name,
+                    path=str(path.resolve()), sha256=digest, source_sha256=source, project_name=item.get("project_name"),
+                    publish_plan=validate_plan(spec.get("publish_plan", {})), created=time.time()))
+            save_json(self.root / "publish-queue.json", queues)
+            return {"slots": queues, "notices": notices}
+
+    def queue_modify(self, entry_id, plan=None):
+        with self._edit_queue() as (queues, notices):
+            for rows in queues.values():
+                for entry in rows:
+                    if entry["id"] == entry_id:
+                        if plan is None:
+                            rows.remove(entry)
+                        else:
+                            entry["publish_plan"] = validate_plan(plan)
+                        save_json(self.root / "publish-queue.json", queues)
+                        return {"slots": queues, "notices": notices}
+            raise ValueError("队列条目已变化，请刷新")
+
+    def queue_reorder(self, slot, entry_ids):
+        with self._edit_queue() as (queues, notices):
+            if slot not in queues or not isinstance(entry_ids, list):
+                raise ValueError("手机或顺序无效")
+            current = {r["id"]: r for r in queues[slot]}
+            if len(entry_ids) != len(current) or set(entry_ids) != current.keys():
+                raise ValueError("队列成员已变化，请刷新后排序")
+            queues[slot] = [current[key] for key in entry_ids]
+            save_json(self.root / "publish-queue.json", queues)
+            return {"slots": queues, "notices": notices}
+
+    def queue_dispatch(self, slots, library, expected_heads=None):
+        with self._edit_queue() as (queues, notices):
+            if not isinstance(slots, list) or not slots or any(s not in queues for s in slots):
+                raise ValueError("请选择待分发手机")
+            heads = {s: queues[s][0] for s in slots if queues[s]}
+            if expected_heads is not None and expected_heads != {s: r["id"] for s, r in heads.items()}:
+                raise ValueError("。".join([*notices, "队首已变化，请刷新核对"]))
+            if not heads:
+                return {"slots": queues, "notices": notices or ["所选队列为空"], "jobs": []}
+            jobs = self.start({s: r["media_id"] for s, r in heads.items()}, library,
+                              {r["media_id"]: r["publish_plan"] for r in heads.values()}, queue_heads=heads)
+            for job in jobs:
+                if job["phase"] == "done":
+                    queues[job["slot"]].pop(0)
+                notices.append(f'{job["slot"]} 号 {job["file"]}：{job["detail"]}')
+            save_json(self.root / "publish-queue.json", queues)
+            return {"slots": queues, "notices": notices, "jobs": jobs}
 
     def resume(self, key, resend=False):
         with self.writer():
@@ -182,6 +296,8 @@ class PhoneDistribution:
                 raise ValueError(publication_message(publication))
             row = {"job_id": key, "slot": job["slot"], "suffix": job["uid"][-6:],
                    "file": job["file"], "source": job["path"], "result": "registered"}
+            if job.get("queue_entry_id"):
+                row["queue_entry_id"] = job["queue_entry_id"]
             action = "复核后补传" if resend else ("继续分发" if job["phase"] == "queued" else "复核手机")
             batch_id = self._run_batch(jobs, [row], action, resend, history=history)
             return dict(job, batch_id=batch_id)

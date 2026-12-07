@@ -2329,7 +2329,8 @@ function SkillsPage({ connected }: { connected: boolean }) {
 }
 
 function LibraryPage() {
-  const { lib, history, toggleHistory } = useApp();
+  const { lib, history, toggleHistory, setPage } = useApp();
+  const [publicationFilter, setPublicationFilter] = useState("all");
   const [project, setProject] = useState("all");
   const scenes = lib.scene_projects || [];
   const projectNames = new Map<string, string>();
@@ -2347,6 +2348,7 @@ function LibraryPage() {
     (v: any) =>
       (history || mainMedia(v)) && v.kind === "post" &&
       (history || v.available) && (filter==="trash"?v.trashed:!v.trashed) &&
+      (publicationFilter === "all" || (v.publication?.status ?? "unpublished") === publicationFilter) &&
       (filter === "all" || filter === "trash" ||
         (filter === "review" && !v.accepted) ||
         (filter === "accepted" && v.accepted)) &&
@@ -2378,6 +2380,11 @@ function LibraryPage() {
           <SceneOptions scenes={scenes}/>
           {Array.from(projectNames, ([id, name]) => <option key={id} value={id}>{name}</option>)}
         </Select>
+        <Select aria-label="发布状态筛选" value={publicationFilter} onChange={(e:any) => {setPublicationFilter(e.target.value); setPicked([]);}}>
+          <option value="all">全部发布状态</option><option value="unpublished">未发布</option>
+          <option value="published">已发布</option><option value="pending">发布待核验</option>
+          <option value="draft_saved">已存草稿</option><option value="scheduled">已定时</option>
+        </Select>
         <span>{items.length} 条成片</span>
       </div>
       <p className="muted">
@@ -2393,7 +2400,8 @@ function LibraryPage() {
         {!!selectedPublished && <small className="muted">{selectedPublished} 条成片{picked.some(id => libraryById.get(id)?.publication?.status === "scheduled") ? "已发布或已定时" : "已发布"}，已从手机分发范围排除。</small>}
       </div>}
       {phoneDialog && <Modal title={phoneDialog.history ? "手机分发记录" : "选择接收手机"} description={phoneDialog.history ? "按操作时间查看每条成片的目标手机与处理结果。" : "逐条勾选接收手机，同一条成片可以发到两台。"} wide onClose={() => setPhoneDialog(null)}>
-        <PhoneDistribution items={phoneDialog.itemIds.map(id => libraryById.get(id) || {id})} history={phoneDialog.history} />
+        <PhoneDistribution items={phoneDialog.itemIds.map(id => libraryById.get(id) || {id})} history={phoneDialog.history}
+          goPublish={() => {setPhoneDialog(null); setPage("skills");}} />
       </Modal>}
       <MediaGrid items={items} picked={picked} setPicked={setPicked} final />
     </>

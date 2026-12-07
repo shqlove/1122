@@ -1,7 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 
 export type Publication = {
-  status: "published" | "pending" | "scheduled";
+  status: "published" | "pending" | "scheduled" | "draft_saved";
   slot?: string;
   account?: string;
   published_at?: number;
@@ -27,7 +27,7 @@ export function PublicationDestination({ publication, details = false }: { publi
   return <div className="grid min-w-0 gap-1">
     <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
       <Badge variant={publication.status === "published" ? "secondary" : "outline"}>
-        {{published: "已发布", scheduled: "已定时", pending: "发布待核验"}[publication.status]}
+        {{published: "已发布", scheduled: "已定时", pending: "发布待核验", draft_saved: "已存草稿"}[publication.status]}
       </Badge>
       {publication.slot && <span>{publication.slot} 号 iPhone</span>}
       {publication.account && <span className="min-w-0 break-all">抖音账号 {publication.account}</span>}

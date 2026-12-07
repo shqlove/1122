@@ -1347,3 +1347,12 @@ pre {
 .qc-panel del { color: #922627; background: #fff0f0; }
 .qc-panel ins { color: #17603b; background: #e7f6ec; }
 .qc-feedback { position: sticky; bottom: 0; background: white; border-top: 1px solid #dce1e6; padding: .65rem; }
+.queue-card { border: 1px solid hsl(var(--border)); padding: .65rem .8rem; border-radius: .6rem; background: white; }
+.queue-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap: 1rem; }
+.queue-columns li { padding: .5rem 0; border-top: 1px solid #ddd; overflow-wrap: anywhere; }
+.publish-plan { display: grid; gap: .45rem; padding: .5rem 0; min-width: 0; }
+.publish-plan label { display: grid; gap: .15rem; }
+.publish-plan input, .publish-plan textarea, .publish-plan select { border: 1px solid #bbb; padding: .3rem .45rem; border-radius: .3rem; min-width: 0; background: white; }
+.picker-images { display: flex; align-items: flex-start; gap: 1rem; margin: .45rem 0; }
+.picker-images figure { min-width: 0; }
+.picker-images img { max-height: min(22rem, 55vh); max-width: 100%; object-fit: contain; }

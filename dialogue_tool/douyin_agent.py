@@ -35,10 +35,11 @@ _PREFLIGHT = [
           {'filename': _TEXT, 'dcim_filename': _TEXT}, ['filename']),
 ]
 _GESTURE = _tool('gesture', '按最新截图操作当前手机。发作品只允许在确认后的 phone_submit 工具执行。',
-                 {'observation_id': _TEXT, 'kind': {'enum': ['tap', 'swipe_up', 'swipe_down']}, 'x': _COORD, 'y': _COORD},
+                 {'observation_id': _TEXT, 'kind': {'enum': ['tap', 'swipe_up', 'swipe_down']}, 'x': _COORD, 'y': _COORD,
+                  'selecting_video': {'type':'boolean', 'description':'预检从账号进入抖音选片时传 true'}},
                  ['observation_id', 'kind'])
-_RESUME = _tool('resume_prepared', '校验当前选片页仍与用户确认过的预检查结果一致，通过后可进入发布设置。',
-                {'observation_id': _TEXT})
+_RESUME = _tool('resume_prepared', '复核选片页。若截图显示锁屏、密码或解锁界面，传 locked=true 保留预检并结束本轮。',
+                {'observation_id': _TEXT, 'locked': {'type': 'boolean'}}, ['observation_id'])
 _INPUT = _tool('input_text', '聚焦最终页输入框，输入确认计划的原文（每段最多 45 字）。',
                {'observation_id': _TEXT, 'text': {**_TEXT, 'maxLength': 45}, 'x': _COORD, 'y': _COORD})
 _ECHO = _tool('text_echo', '在输入后的新截图核对刚输入的一段是否完整回显。', {
@@ -49,8 +50,8 @@ _SUBMIT = _tool('submit', '按用户确认的模式提交一次：公开或定�
 _CLEANUP = [
     _tool('cleanup_open', '打开已核实发布且选择清理的本台手机的系统照片。', {}),
     _tool('cleanup_verify', '用当前单条视频详情的照片文件名和截图，核对已发布的相册源视频。', {
-        'filename': _TEXT, 'observation_id': _TEXT,
-    }),
+        'filename': _TEXT, 'observation_id': _TEXT, 'frames_match': {'type':'boolean'}, 'duration_seconds': {'type':'number'},
+    }, ['filename', 'observation_id']),
     _tool('cleanup_trash', '从已核对的单条视频页打开删除确认框。', {
         'observation_id': _TEXT, 'x': _COORD, 'y': _COORD,
     }),
@@ -65,7 +66,8 @@ _CLEANUP = [
 
 def _record_tool(mode):
     statuses = ['ready', 'blocked'] if mode == 'prepare' else ['armed', 'published', 'reviewing', 'draft_saved', 'scheduled', 'blocked']
-    evidence = {} if mode == 'prepare' else {'observed_plan': {
+    evidence = {'cover_box': {'type':'array', 'items':_COORD, 'minItems':4, 'maxItems':4,
+                'description':'在最终选片截图中唯一已选视频缩略图的左、上、右、下百分比，用作无本地封面时的预览'}} if mode == 'prepare' else {'observed_plan': {
         'type': 'object', 'description': 'armed 前从最终页读到的文案、话题、方式与定时时间',
         'properties': {'title': {'type': 'string'}, 'caption': {'type': 'string'},
                        'hashtags': {'type': 'array', 'items': _TEXT},
@@ -98,7 +100,7 @@ def _respond(publish, batch_id, slot, client, event, tools):
         client.respond(event['id'], {'success': True, 'contentItems': items})
         return ((action == 'record' and args.get('status') in {'ready', 'blocked', 'published', 'reviewing', 'draft_saved', 'scheduled'})
                 or (action == 'text_echo' and result.get('status') == 'blocked')
-                or action == 'cleanup_record')
+                or result.get('awaiting_unlock') is True or action == 'cleanup_record')
     except Exception as exc:
         client.respond(event['id'], {'success': False, 'contentItems': [
             {'type': 'inputText', 'text': str(exc)}]})
@@ -146,9 +148,10 @@ def _run_phone(publish, batch, row, client, instructions):
                                       '从「我」核对账号和已有作品，再点「＋」进入相册，对照随附两帧和精确时长勾选唯一目标。')
             task = ('用户在技能大全发起检查。检查视频和账号。' + target_instruction +
                     '如果已有作品与目标高度吻合，记录 blocked 并写明证据。'
-                    '核对通过的手机停在选片页，记录结果并等用户在工作台确认。')
+                    '从账号进入选片页的点击传 selecting_video=true。停在选片页，记录 ready 时传唯一已选缩略图的 cover_box，等用户确认。')
         else:
             task = ('用户已确认本机计划。先截图并 phone_resume_prepared，点两次下一步进入最终页。'
+                    '若首张图是锁屏、密码键盘或解锁提示，在 phone_resume_prepared 传 locked=true，立即结束等用户解锁。'
                     '按计划依次输入标题、正文和各话题，每段最长45字，每段后 phone_screen 并用 phone_text_echo 报告是否回显。'
                     '连续两次未写入即停止。核对 AI 声明、文案和模式；定时须设置并核对精确时间，公开须核对所有人可见。'
                     '用最新截图登记 armed，有计划时传 observed_plan。重新截图后按模式 phone_submit 一次，'

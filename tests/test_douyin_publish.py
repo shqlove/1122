@@ -22,15 +22,16 @@ DELETE_VIDEO = (50, 84)
 def session(tmp_path, monkeypatch):
     publisher = publishing.DouyinPublish(tmp_path, postprocess_root=tmp_path / "post")
     save_json(publisher.distribution.root / "phones.json", {"01": "stable-01", "02": "stable-02"})
-    monkeypatch.setattr(publishing, "devices", lambda: {
+    monkeypatch.setattr(publishing, "devices", lambda **options: {
         "stable-01": {"serial": "live-01", "connectTime": 1},
         "stable-02": {"serial": "live-02", "connectTime": 1},
     })
     monkeypatch.setattr(publishing, "_read_video", lambda _uid, _filename: dict(MEDIA))
+    monkeypatch.setattr(publishing, "_usb_position", lambda *args, **kwargs: {"total_videos": 6, "reverse_index": 2})
     monkeypatch.setattr(publishing, "desktop_directory", lambda: tmp_path)
     fake = SimpleNamespace(cover="#986da1", info_name="IMG_0017.MOV", taps=[], texts=[], before_tap=None, scene="publish")
 
-    def request(action, devices, data):
+    def request(action, devices, data, **options):
         assert devices in {"live-01", "live-02"}
         if action == "screenFile":
             image = Image.new("RGB", (200, 450), "white")
@@ -272,6 +273,9 @@ def test_fast_prepare_attaches_both_frames_to_initial_turn(session, qc_media, mo
         douyin_agent._run_phone(publisher, batch, row, Client(), "mock")
         assert usb == [("stable-01", VIDEO)] and not fake.taps
         publisher.record(batch["id"], SLOT, "ready", "选片唯一", ACCOUNT, VIDEO, digest, _observation(publisher, batch["id"]))
+        for kind in ("cover", "prepared"):
+            with Image.open(publisher.preview_path(batch["id"], SLOT, kind)) as preview:
+                assert preview.format == "JPEG" and preview.width <= 320
     finally:
         publisher.end(batch["id"])
 
@@ -832,6 +836,140 @@ def test_legacy_published_uses_exact_canonical_name_and_preclick_block_can_retry
         assert len(fake.taps) == 3
     finally:
         publisher.end(fresh)
+
+
+def test_probe_takes_one_readonly_frame_per_online_phone(session, monkeypatch):
+    publisher, fake = session
+    _assigned_plan(publisher)
+    assert [(p["slot"], p["has_target"]) for p in publisher.state()["phones"]] == [("01", True), ("02", False)]
+    actions = []
+    original = publishing.request
+
+    def capture(action, devices, data, timeout):
+        actions.append((action, devices))
+        assert 0 < timeout <= 1
+        if devices == "live-02":
+            Image.new("RGB", (240, 480), "black").save(Path(data["savePath"]) / "screen.png")
+        else:
+            original(action, devices, data)
+
+    monkeypatch.setattr(publishing, "request", capture)
+    good, dark = publisher.probe_screens()
+    assert sorted(actions) == [("screenFile", "live-01"), ("screenFile", "live-02")]
+    assert good["ok"] and (good["width"], good["height"]) == (200, 450)
+    assert good["preview_url"].startswith("data:image/jpeg;base64,")
+    assert dark["online"] and not dark["ok"] and "解锁" in dark["message"]
+    monkeypatch.setattr(publishing, "devices", lambda **options: {})
+    assert all(not r["online"] for r in publisher.probe_screens())
+    assert len(actions) == 2 and not fake.taps and not publisher._batches() and not publisher._observations
+
+
+def test_manual_cover_preview_and_lock_retry_keep_original_selection(session):
+    import threading
+    from urllib.request import urlopen
+    from dialogue_tool.desktop import DesktopAPI
+
+    publisher, fake = session
+    batch_id = publisher.begin([SLOT])["id"]
+    publisher.verify_media(batch_id, SLOT, VIDEO)
+    assert publisher._load(batch_id)["rows"][0]["step"] == "usb_verified"
+    publisher.open(batch_id, SLOT, "douyin")
+    assert publisher._load(batch_id)["rows"][0]["step"] == "checking_account"
+    publisher.record(batch_id, SLOT, "ready", "已选中", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                     _observation(publisher, batch_id), cover_box=[10, 10, 50, 32])
+    publisher.end(batch_id)
+    with Image.open(publisher.preview_path(batch_id, SLOT, "cover")) as im:
+        assert im.format == "JPEG" and im.width == 80
+    assert publisher.preview_path(batch_id, SLOT, "prepared").is_file()
+    desktop = object.__new__(DesktopAPI)
+    desktop._douyin, desktop.lock = publisher, threading.RLock()
+    url = desktop.douyin_publish_preview(batch_id, SLOT, "prepared")
+    try:
+        assert url.startswith("http://127.0.0.1:")
+        with urlopen(url, timeout=2) as response:
+            assert response.headers.get_content_type() == "image/jpeg"
+            assert response.read() == publisher.preview_path(batch_id, SLOT, "prepared").read_bytes()
+    finally:
+        desktop._media_server.server.shutdown()
+        desktop._media_server.server.server_close()
+    for args in [(batch_id, "02", "prepared"), ("../invalid", SLOT, "cover"), (batch_id, SLOT, "../other")]:
+        with pytest.raises(ValueError):
+            publisher.preview_path(*args)
+    row = publisher._load(batch_id)["rows"][0]
+    assert row["step_label"] == publishing.STEP_LABELS["ready"]
+    snapshot = row["prepared_screen"]
+    fake.scene = "asleep"
+    with pytest.raises(ValueError, match="请解锁"):
+        publisher.confirm(batch_id)
+    assert publisher._load(batch_id)["rows"][0]["status"] == "ready"
+    fake.scene = "publish"
+    publisher.confirm(batch_id)
+    locked = publisher.resume_prepared(batch_id, SLOT, _observation(publisher, batch_id), locked=True)
+    assert locked["awaiting_unlock"]
+    publisher.end(batch_id)
+    batch = publisher._load(batch_id)
+    assert batch["confirmable"] and batch["rows"][0]["prepared_screen"] == snapshot
+    peer = {"slot": "02", "uid": "stable-02", "status": "published", "media_sha256": "cd" * 32}
+    batch["rows"].append(peer)
+    publisher._save(batch)
+    assert publisher.confirm(batch_id)["slots"] == [SLOT]
+    _publish(publisher, batch_id, "published")
+    publisher.end(batch_id)
+    row, other = publisher._load(batch_id)["rows"]
+    assert len(fake.taps) == 3 and (row["step"], row["status"]) == ("complete", "published")
+    assert other == peer
+
+
+def test_unrecorded_import_name_requires_frames_duration_and_unique_bytes(session, monkeypatch):
+    publisher, fake = session
+    published_id = _published_batch(publisher)
+    old = publisher._load(published_id)
+    del old["rows"][0]["album_filename"]
+    old["rows"][0]["usb_preverified"] = True
+    publisher._save(old)
+    batch_id = publisher.begin_auto_cleanup()["id"]
+    monkeypatch.setattr(publisher, "_cleanup_preview", lambda *_: {"duration_seconds": 6.2, "images": [{}, {}]})
+    try:
+        publisher.cleanup_context(batch_id, SLOT, f"{published_id}:{SLOT}")
+        result = publisher.cleanup_open(batch_id, SLOT)
+        assert result["unrecorded_alias"] and result["reverse_index"] == 2 and result["total_videos"] == 6
+        fake.scene = "info"
+        def verify(name, matched, duration):
+            return publisher.cleanup_verify(batch_id, SLOT, name, _observation(publisher, batch_id), matched, duration)
+        for args in [(VIDEO, False, 6), (ALBUM_NAME, False, 6), (ALBUM_NAME, True, 8), ("IMG_9999.MOV", True, 6)]:
+            with pytest.raises(ValueError, match="需唯一匹配"):
+                verify(*args)
+        def ambiguous(*args, verify_unique):
+            assert verify_unique
+            raise ValueError("USB 重复")
+        with monkeypatch.context() as context:
+            context.setattr(publishing, "_usb_position", ambiguous)
+            with pytest.raises(ValueError, match="USB 重复"):
+                verify(ALBUM_NAME, True, 6)
+        assert publisher._load(batch_id)["rows"][0]["cleanup_status"] == "checking"
+        assert verify(ALBUM_NAME, True, 6)["album_filename"] == ALBUM_NAME
+        assert len(fake.taps) == 3  # Only the simulated publication, no cleanup tap.
+    finally:
+        publisher.end(batch_id)
+
+
+def test_usb_position_orders_videos_and_requires_unique_matching_bytes(monkeypatch):
+    import hashlib
+    import sys
+    files = {"new.mp4": (3, b"abc"), VIDEO: (2, b"xyz"), "old.mov": (1, b"0000"), "new.jpg": (4, b"img")}
+    afc = SimpleNamespace(
+        listdir=lambda _: ["100APPLE", "other"],
+        listdir_info=lambda _: [SimpleNamespace(st_name=n, st_mtime=t, st_size=len(b)) for n, (t, b) in files.items()],
+        iter_content=lambda path: iter([files[Path(path).name][1]]),
+        get_socket=lambda: SimpleNamespace(settimeout=lambda _: None), close=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "tidevice", SimpleNamespace(Device=lambda _: SimpleNamespace(sync=afc)))
+    row = {"uid": "mock", "filename": VIDEO, "media_sha256": hashlib.sha256(b"xyz").hexdigest()}
+    position = publishing._usb_position(row, verify_unique=True)
+    assert (position["reverse_index"], position["total_videos"]) == (2, 3)
+    files["copy.mp4"] = (0, b"xyz")
+    with pytest.raises(ValueError, match="无法按哈希唯一"):
+        publishing._usb_position(row, verify_unique=True)
 
 
 def _seed_other_publication(publisher, status, *, digest=MEDIA["media_sha256"], source=None):

@@ -73,7 +73,7 @@ class PublicationHistory:
             for row in batch["rows"]:
                 if not isinstance(row, dict):
                     raise ValueError("抖音发布历史格式无效，请先核对发布记录")
-                if batch.get("mode") == "publish" and row.get("status") in _ACTIVE_PUBLICATIONS:
+                if batch.get("mode") == "publish" and row.get("status") in _ACTIVE_PUBLICATIONS | {"draft_saved"}:
                     published_rows.append(row)
                     self._add_lineage(row.get("media_sha256"), row.get("source_sha256"))
                 if batch.get("mode") == "cleanup" and row.get("cleanup_status"):
@@ -85,7 +85,7 @@ class PublicationHistory:
         self._records = {}
         for row in published_rows:
             record = {
-                "status": row["status"] if row["status"] in _COMMITTED else "pending",
+                "status": row["status"] if row["status"] in _COMMITTED | {"draft_saved"} else "pending",
                 "slot": row.get("slot") or "",
                 "account": row.get("account") or "",
                 "published_at": row.get("updated") or row.get("submitted") or None,
@@ -113,7 +113,7 @@ class PublicationHistory:
     @staticmethod
     def _priority(record):
         stamp = record["published_at"]
-        return record["status"] in _COMMITTED, stamp if isinstance(stamp, (int, float)) else 0
+        return record["status"] in _COMMITTED, record["status"] != "draft_saved", stamp if isinstance(stamp, (int, float)) else 0
 
     def source_for(self, output_sha256):
         sources = self._lineages.get(_digest(output_sha256), ())
@@ -127,9 +127,11 @@ class PublicationHistory:
             keys.add(("source", source))
         return keys
 
-    def find(self, output_sha256, source_sha256=None, *, published_only=False):
+    def find(self, output_sha256, source_sha256=None, *, published_only=False, include_drafts=False):
         matches = (self._records[key] for key in self.identity(output_sha256, source_sha256) if key in self._records)
         record = max(matches, key=self._priority, default=None)
         if record is None or (published_only and record["status"] not in _COMMITTED):
+            return None
+        if record["status"] == "draft_saved" and not include_drafts:
             return None
         return dict(record)

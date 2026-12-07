@@ -286,6 +286,25 @@ const assert = require("node:assert/strict");
                 ] : [],
                 batches: window.__phoneBatches || [], error:"",
               };
+              if (name === "douyin_default_hashtags") {
+                if (args.length) window.__hashtags=args[0];
+                return window.__hashtags || ["#常用"];
+              }
+              if (name === "douyin_publish_plan_defaults") {
+                const plan = {title:"推荐标题",caption:"推荐正文",hashtags:["#推荐"],publish_mode:"public",schedule_at:""};
+                return Array.isArray(args[0]) ? Object.fromEntries(args[0].map(id=>[id,plan])) : plan;
+              }
+              if (name.startsWith("publish_queue_")) {
+                const q = window.__publishQueue ||= {"01":[], "02":[]};
+                if (name === "publish_queue_add") for(const entry of args[0]) q[entry.slot].push({...entry,id:entry.media_id,file:entry.media_id+".mp4"});
+                if (name === "publish_queue_remove") for (const s of ["01","02"]) q[s]=q[s].filter(e=>e.id!==args[0]);
+                if (name === "publish_queue_reorder") q[args[0]]=args[1].map(id=>q[args[0]].find(e=>e.id===id));
+                if (name === "publish_queue_plan_save") Object.values(q).flat().find(e=>e.id===args[0]).publish_plan=args[1];
+                if (name === "publish_queue_dispatch_next") for(const s of args[0]) q[s].shift();
+                return {slots:q,notices:[]};
+              }
+              if (name === "douyin_probe_screens") return [{slot:"01",online:true,ok:true,width:200,height:450,message:"截图正常"}];
+              if (name === "douyin_publish_preview") return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
               if (name === "phone_distribution_start") {
                 window.__phoneBatches = [{id:"batch1", created:1700000000, action:"分发", rows:[{slot:"02",suffix:"000002",file:"final.mp4",result:"skipped_record"}]}];
                 return [{batch_id:"batch1"}];
@@ -300,7 +319,7 @@ const assert = require("node:assert/strict");
               }
               if (name === "douyin_publish_state") {
                 return {
-                  phones: [{slot:"01",suffix:"000001",online:true}, {slot:"02",suffix:"000002",online:true}],
+                  phones: [{slot:"01",suffix:"000001",online:true,has_target:true}, {slot:"02",suffix:"000002",online:true,has_target:false}],
                   batch: window.__douyinBatch || null,
                   error: "",
                 };
@@ -348,7 +367,9 @@ const assert = require("node:assert/strict");
               }
               if (name === "workbench_library")
                 return {
-                  items: window.__postRows ? [...items, ...window.__postRows] : window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
+                  items: window.__queueFixture ? [...items, ...Array.from({length:19}, (_,i) => ({
+                    ...items[1], id:"queue-"+i, path:"queue-"+i+".mp4", group_number:i+2
+                  }))] : window.__postRows ? [...items, ...window.__postRows] : window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
                     ...items[0], id:'wan-raw-'+i, model:'wan3.0-video', project_id:id,
                     project_name:'万相回归原片 '+i, context_ir:null, resolution:'480P', ratio:'adaptive',
                     archive_path:'', path:'wan-'+i+'.mp4', width:740, height:554, has_audio:i===0
@@ -773,13 +794,30 @@ const assert = require("node:assert/strict");
   await page.locator(".media-card").getByRole("checkbox").check();
   await page.getByRole("button", {name:"为所选 1 条成片选择手机"}).click();
   assert.equal(await page.getByRole("button", {name:/确认分发/}).isDisabled(), true);
+  const planDialog = page.getByRole("dialog", {name:"选择接收手机"});
+  await planDialog.getByText("编辑发布计划 · 推荐标题", {exact:true}).click();
+  assert.equal(await planDialog.getByLabel("正文", {exact:true}).inputValue(), "推荐正文");
+  await planDialog.getByLabel("标题", {exact:true}).fill("实测标题");
+  await planDialog.getByLabel("正文", {exact:true}).fill("逐项确认的正文");
+  await planDialog.getByRole("button", {name:"套用常用话题"}).click();
+  await page.waitForFunction(() => [...document.querySelectorAll(".publish-plan input")].some(el => el.value === "#常用"));
+  assert.equal(await planDialog.getByLabel("话题（空格分隔）").inputValue(), "#常用");
+  await planDialog.getByLabel("话题（空格分隔）").fill("#历史 #文化");
+  await planDialog.getByRole("button", {name:"存为常用话题"}).click();
+  await planDialog.getByText("常用话题已保存").waitFor();
+  await planDialog.getByLabel("发布方式").selectOption("scheduled");
+  await planDialog.getByLabel("定时时间", {exact:false}).fill("2026-12-09T12:30");
   await page.getByLabel("final.mp4 发给 02 号").check();
   assert.match(await page.getByRole("region", {name:"本次发送清单"}).innerText(), /final\.mp4.*02 号/s);
   await page.getByRole("button", {name:"确认分发 · 1 份至 1 台手机"}).click();
   await page.waitForFunction(() => window.__calls.some(v => v[0] === "phone_distribution_start"));
   assert.deepEqual(await page.evaluate(() => window.__calls.find(v => v[0] === "phone_distribution_start")[1]), {"02":["post1"]});
+  assert.deepEqual(await page.evaluate(() => window.__calls.find(v => v[0] === "phone_distribution_start")[2].post1),
+    {title:"实测标题",caption:"逐项确认的正文",hashtags:["#历史","#文化"],publish_mode:"scheduled",schedule_at:"2026-12-09 12:30"});
   await page.getByRole("region", {name:"本次分发结果"}).getByText("此前已核验，本次跳过").waitFor();
-  await page.keyboard.press("Escape");
+  await planDialog.getByRole("button", {name:"前往技能大全核对发布 →"}).click();
+  await page.getByRole("region", {name:"待发排期队列"}).waitFor();
+  await page.getByRole("button", {name:"成片库",exact:true}).click();
   await page.getByRole("button", {name:"分发记录",exact:true}).click();
   await page.locator("summary").filter({hasText:"1 份 · 02 号"}).click();
   await page.getByText("此前已核验，本次跳过").waitFor();
@@ -793,6 +831,13 @@ const assert = require("node:assert/strict");
   });
   const publishedCard = page.locator(".media-card").filter({hasText:"published.mp4"});
   await publishedCard.getByText("已发布", {exact:true}).waitFor();
+  const publicationFilter = page.getByLabel("发布状态筛选");
+  await publicationFilter.selectOption("unpublished");
+  assert.equal(await publishedCard.count(), 0);
+  await publicationFilter.selectOption("published");
+  assert.equal(await page.locator(".media-card").count(), 1);
+  await publishedCard.waitFor();
+  await publicationFilter.selectOption("all");
   await publishedCard.getByText("01 号 iPhone", {exact:true}).waitFor();
   await publishedCard.getByText("抖音账号 已核验账号", {exact:true}).waitFor();
   await publishedCard.getByRole("button", {name:"预览",exact:true}).click();
@@ -831,6 +876,42 @@ const assert = require("node:assert/strict");
     window.dispatchEvent(new Event("pywebviewready"));
   });
   await publishedCard.waitFor({state:"hidden"});
+  await page.evaluate(() => {window.__queueFixture = true; window.dispatchEvent(new Event("pywebviewready"));});
+  await page.locator(".media-card").filter({hasText:"queue-18.mp4"}).waitFor();
+  await page.getByRole("button",{name:"选择筛选结果",exact:true}).click();
+  await page.getByRole("button",{name:"为所选 20 条成片选择手机"}).click();
+  await page.getByRole("button",{name:"交替分配给 01 / 02 号"}).click();
+  await page.getByText("已加入待发队列").waitFor();
+  await page.getByRole("button",{name:"前往技能大全核对发布 →"}).click();
+  const queue = page.getByRole("region",{name:"待发排期队列"});
+  for (const s of ["01","02"]) await queue.getByText(s+" 号待发 10 条").waitFor();
+  await queue.getByText("管理队列与发布计划").click();
+  const slotQueue = queue.getByRole("region",{name:"01 号队列"});
+  const queueRow = slotQueue.getByRole("listitem").first();
+  const firstName = await queueRow.locator("strong").textContent();
+  await queueRow.getByRole("button",{name:"下移"}).click();
+  await slotQueue.getByRole("listitem").nth(1).getByText(firstName.replace(/^1\./,"2.")).waitFor();
+  await queueRow.getByRole("button",{name:"编辑文案"}).click();
+  await queueRow.getByRole("button",{name:"恢复推荐文案"}).click();
+  await queueRow.getByLabel("标题",{exact:true}).fill("队列草稿");
+  await queueRow.getByRole("button",{name:"套用常用话题"}).click();
+  await queueRow.getByLabel("发布方式").selectOption("draft");
+  await queueRow.getByRole("button",{name:"保存队列文案"}).click();
+  const savedPlan = await page.evaluate(() => window.__calls.find(v => v[0] === "publish_queue_plan_save"));
+  assert.equal(savedPlan[2].title, "队列草稿");
+  assert.equal(savedPlan[2].publish_mode, "draft");
+  assert.deepEqual(savedPlan[2].hashtags, ["#历史","#文化"]);
+  await slotQueue.getByRole("listitem").last().getByRole("button",{name:"移出队列"}).click();
+  await queue.getByText("01 号待发 9 条").waitFor();
+  await queue.getByLabel("02 号队首参与分发").uncheck();
+  await queue.getByRole("button",{name:"取出下一批并分发到手机"}).click();
+  await queue.getByText("01 号待发 8 条").waitFor();
+  await queue.getByText("02 号待发 10 条").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.__calls.find(v => v[0] === "publish_queue_dispatch_next").slice(1)),
+    [["01"],{"01":savedPlan[1]}]);
+  await page.getByRole("button",{name:"成片库",exact:true}).click();
+  await page.evaluate(() => {window.__queueFixture = false; window.__publishQueue = {"01":[],"02":[]}; window.dispatchEvent(new Event("pywebviewready"));});
+  console.log("PASS: Step 5B publication filters, inline schedule and hashtags, direct navigation, 20-item alternating queue, draft edits, reorder, removal and selected head dispatch");
   console.log('PASS: published library items show destination and details, mixed distribution excludes them, published retries are read-only');
   const beforeSkillsViewport = page.viewportSize();
   await page.setViewportSize({width:1072,height:700});
@@ -849,6 +930,13 @@ const assert = require("node:assert/strict");
   await page.getByRole("button", {name:"技能大全",exact:true}).click();
   await page.getByText("2 台在线 / 2 台已绑定", {exact:true}).waitFor();
   const publishSkill = page.getByRole("button", {name:"抖音发布",exact:true});
+  assert.equal(await page.getByLabel("选择 01 号发布").isChecked(), true);
+  assert.equal(await page.getByLabel("选择 02 号发布").isChecked(), false);
+  await page.getByLabel("选择 02 号发布").check();
+  await page.getByLabel("选择 02 号发布").uncheck();
+  await page.getByRole("button", {name:"测投屏截图"}).click();
+  await page.getByText("01 号 · 截图正常 200×450").waitFor();
+  assert.equal(await page.evaluate(() => window.__calls.some(v => v[0] === "douyin_publish_start")), false);
   const cleanupSkill = page.getByRole("button", {name:"清理已发布原片",exact:true});
   const cleanupHistory = page.getByRole("button", {name:"清理记录",exact:true});
   const cleanupDialog = page.getByRole("dialog", {name:"已发布原片清理结果",exact:true});
@@ -873,7 +961,21 @@ const assert = require("node:assert/strict");
   const publishConfirm = page.getByRole("button", {name:/^确认公开发布/});
   assert.equal(await publishConfirm.count(), 0);
   assert.equal(await page.getByLabel("当前项目", {exact:true}).count(), 0);
-  await page.evaluate(() => { window.__holdPublishStart = true; });
+  await page.evaluate(() => {
+    window.__holdPublishStart = true;
+    window.__tones = 0;
+    window.AudioContext = class {
+      state = "running";
+      currentTime = 0;
+      resume() {return Promise.resolve();}
+      close() {return Promise.resolve();}
+      createOscillator() {return {frequency:{},connect(){},start(){window.__tones++;},stop(){}};}
+      createGain() {return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){}};}
+    };
+  });
+  const mute = page.getByLabel("预检提示音静音");
+  await mute.check();
+  await mute.uncheck();
   await publishSkill.click();
   await page.waitForFunction(() => typeof window.__releasePublishStart === "function");
   assert.equal(await cleanupSkill.isEnabled(), false);
@@ -885,20 +987,34 @@ const assert = require("node:assert/strict");
   await page.evaluate(() => window.__releasePublishStart());
   await publishProgress.getByText("检查中", {exact:true}).waitFor();
   assert.equal(await publishConfirm.count(), 0);
-  assert.deepEqual(await page.evaluate(() => window.__calls.filter(v => ["douyin_publish_start","douyin_publish_confirm"].includes(v[0]))), [["douyin_publish_start"]]);
+  assert.deepEqual(await page.evaluate(() => window.__calls.filter(v => ["douyin_publish_start","douyin_publish_confirm"].includes(v[0]))), [["douyin_publish_start",["01"]]]);
   await page.evaluate(() => {
     window.__douyinBatch.status = "finished";
     window.__douyinBatch.confirmable = true;
+    Object.assign(window.__douyinBatch.rows[0], {step:"ready",step_label:"选片已核对，等待确认",
+      generated:true,has_prepared_preview:true,has_cover_preview:true});
     window.__douyinBatch.rows[1] = {slot:"02",status:"blocked",detail:"图库里没有待发布视频"};
   });
   await publishProgress.getByText("可发布 · 已选片", {exact:true}).waitFor();
+  for (const alt of ["目标成片封面","手机选片页"]) await publishProgress.getByRole("img", {name:alt,exact:true}).waitFor();
+  await publishProgress.getByRole("progressbar", {name:"01 号发布步骤"}).waitFor();
+  await publishProgress.getByText(/需声明内容由 AI 生成/).waitFor();
   await publishProgress.getByText("抖音账号 测试账号", {exact:true}).waitFor();
   await publishProgress.getByText("视频 IMG_0001.MOV", {exact:true}).waitFor();
   await publishProgress.getByText("图库里没有待发布视频", {exact:true}).waitFor();
+  await page.waitForFunction(() => window.__tones === 1);
+  await page.evaluate(() => {window.__failApi = {douyin_publish_confirm:"检测到手机已息屏或锁屏，请解锁手机停留在原选片页后重新点击确认发布"};});
+  await publishConfirm.click();
+  await page.getByRole("alert").filter({hasText:"请解锁手机"}).waitFor();
+  await publishProgress.getByRole("img",{name:"手机选片页",exact:true}).waitFor();
+  await page.evaluate(() => {window.__failApi = {};});
   await page.getByRole("button", {name:"确认公开发布 1 台",exact:true}).click();
   await publishProgress.getByText("已尝试提交 · 待核查", {exact:true}).waitFor();
   assert.equal(await publishProgress.getByText("已发布", {exact:true}).count(), 0);
-  assert.deepEqual(await page.evaluate(() => window.__calls.filter(v => v[0] === "douyin_publish_confirm")), [["douyin_publish_confirm","douyin-preflight"]]);
+  assert.deepEqual(await page.evaluate(() => window.__calls.filter(v => v[0] === "douyin_publish_confirm")),
+    [["douyin_publish_confirm","douyin-preflight"],["douyin_publish_confirm","douyin-preflight"]]);
+  assert.equal(await page.evaluate(() => window.__tones), 1);
+  console.log("PASS: Step 5B read-only screen probe, individual phones, live step, two confirmation images, one completion tone and same-batch unlock retry");
   await page.evaluate(() => {
     window.__douyinBatch.status = "finished";
     Object.assign(window.__douyinBatch.rows[0], {status:"published", detail:"作品列表已核验"});

@@ -422,7 +422,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               'height': job.get('media', {}).get('height') or parent.get('height'),
                               'resolution': parent.get('resolution'),
                               'source_sha256': source_sha, 'output_sha256': job.get('outputSha256'),
-                              'publication': publications.find(job.get('outputSha256'), source_sha),
+                              'publication': publications.find(job.get('outputSha256'), source_sha, include_drafts=True),
                               'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'),
                               'path': job.get('output'), 'available': bool(job.get('output') and Path(job['output']).is_file()),
                               'duration': job.get('media', {}).get('duration'),

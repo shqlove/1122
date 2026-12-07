@@ -195,3 +195,76 @@ def test_distribution_does_not_block_pending_publication(setup, monkeypatch):
     row, = queue.start({"02": "a"}, lib)
     assert row["phase"] == "done"
     assert calls == [("uploadFile",)]
+
+
+def test_twenty_item_queue_survives_reopen_and_checks_edited_heads(setup, monkeypatch, tmp_path):
+    queue, library, online = setup
+    entries = []
+    for n in range(20):
+        media_id = f"clip-{n}"
+        path = tmp_path / f"{media_id}.mp4"
+        path.write_bytes(media_id.encode())
+        library[media_id] = dict(path=str(path), kind="post", available=True)
+        entries.append(dict(media_id=media_id, slot="01" if n % 2 == 0 else "02"))
+    with pytest.raises(ValueError):
+        queue.queue_add([*entries, {"media_id": "missing", "slot": "01"}], library)
+    assert not any(queue.queue_state()["slots"].values())
+    slots = queue.queue_add(entries, library)["slots"]
+    assert [len(rows) for rows in slots.values()] == [10, 10]
+    queue = phones.PhoneDistribution(tmp_path)
+    assert queue.queue_state()["slots"] == slots
+    first, second = slots["01"][:2]
+    order = [r["id"] for r in slots["01"]]
+    queue.queue_reorder("01", [order[1], order[0], *order[2:]])
+    queue.queue_modify(second["id"], {"title": "仅草稿", "publish_mode": "draft"})
+    queue.queue_modify(first["id"])
+    heads = {"01": second["id"], "02": slots["02"][0]["id"]}
+    online.pop("stable2")
+    monkeypatch.setattr(phones, "find_on_phone", lambda *args: "/DCIM/verified.mp4")
+    monkeypatch.setattr(phones, "request", lambda *a, **k: pytest.fail("unexpected transfer"))
+    receipt = queue.queue_dispatch(["01", "02"], library, heads)
+    assert [job["phase"] for job in receipt["jobs"]] == ["done", "queued"]
+    assert receipt["jobs"][0]["publish_plan"]["title"] == "仅草稿"
+    assert [len(rows) for rows in receipt["slots"].values()] == [8, 10]
+    with pytest.raises(ValueError, match="队首已变化"):
+        queue.queue_dispatch(["01", "02"], library, heads)
+    online["stable2"] = {"serial": "reconnected"}
+    assert queue.resume(receipt["jobs"][1]["id"])["phase"] == "done"
+    assert len(queue.queue_state()["slots"]["02"]) == 9
+
+
+@pytest.mark.parametrize("status,kept", [("published", False), ("scheduled", False),
+                                         ("reviewing", True), ("draft_saved", True)])
+def test_queue_prunes_by_global_lineage(setup, status, kept):
+    queue, library, _ = setup
+    source = "ee" * 32
+    for item in library.values():
+        item.update(output_sha256=phones.file_digest(Path(item["path"])), source_sha256=source)
+    queue.queue_add([{"media_id": "a", "slot": "01"}], library)
+    with pytest.raises(ValueError, match="同源"):
+        queue.queue_add([{"media_id": "b", "slot": "02"}], library)
+    _save_publication(queue, library["b"]["output_sha256"], status, source=source)
+    after = queue.queue_state()
+    assert bool(after["slots"]["01"]) is kept
+    assert bool(after["notices"]) is not kept
+
+
+def test_queue_receipt_recovers_after_interruption_without_sending_next(setup, monkeypatch):
+    queue, library, _ = setup
+    slots = queue.queue_add([{"media_id": k, "slot": "01"} for k in library], library)["slots"]
+    monkeypatch.setattr(phones, "find_on_phone", lambda *a: "/DCIM/found.mp4")
+    monkeypatch.setattr(phones, "request", lambda *a, **k: pytest.fail("unexpected transfer"))
+    def interrupted_save(path, value):
+        if path.name == "publish-queue.json":
+            raise OSError("模拟中断")
+        save_json(path, value)
+    with monkeypatch.context() as context:
+        context.setattr(phones, "save_json", interrupted_save)
+        with pytest.raises(OSError, match="模拟中断"):
+            queue.queue_dispatch(["01"], library)
+    reopened = phones.PhoneDistribution(queue.root.parent)
+    assert reopened.queue_state()["slots"]["01"] == slots["01"][1:]
+    Path(library["b"]["path"]).write_bytes(b"replacement")
+    with pytest.raises(ValueError, match="内容已变化"):
+        reopened.queue_dispatch(["01"], library)
+    assert len(reopened.batches()) == 1

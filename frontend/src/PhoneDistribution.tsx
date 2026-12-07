@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { api } from "./lib/api";
+import { PublishPlanEditor, type PublishPlan } from "./PublishPlanEditor";
 import { committed, PublicationDestination, type Publication } from "./Publication";
 
 export type DistributionMedia = { id: string; path?: string; project_name?: string; available?: boolean; trashed?: boolean; publication?: Publication };
@@ -29,13 +30,16 @@ function Receipt({ batch }: { batch: Batch }) {
     </li>)}</ul>;
 }
 
-export function PhoneDistribution({ items, history }: { items: DistributionMedia[]; history: boolean }) {
+export function PhoneDistribution({ items, history, goPublish }: { items: DistributionMedia[]; history: boolean; goPublish: () => void }) {
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const [choices, setChoices] = useState<Record<string, string[]>>({});
   const [receiptId, setReceiptId] = useState("");
+  const [plans, setPlans] = useState<Record<string, PublishPlan>>({});
+  const [planAttempt, setPlanAttempt] = useState(0);
+  const [queued, setQueued] = useState(false);
   async function refresh() {
     setState(await api("phone_distribution_state"));
   }
@@ -65,6 +69,30 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
     !committed(item.publication) && item.available && !item.trashed && /\.mp4$/i.test(item.path || "")
   );
   const distributableIds = new Set(distributable.map(item => item.id));
+  const idsKey = JSON.stringify([...distributableIds]);
+  useEffect(() => {
+    let active = true;
+    const ids = JSON.parse(idsKey);
+    if (!history && ids.length) {
+      api("douyin_publish_plan_defaults", ids).then(result => {
+        if (active) setPlans(current => ({...result, ...current}));
+      }).catch(e => {if (active) setError(String(e));});
+    }
+    return () => {active = false;};
+  }, [idsKey, history, planAttempt]);
+  const plansReady = distributable.length > 0 && distributable.every(item => plans[item.id]);
+  async function enqueue(slot: string) {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true); setError("");
+    try {
+      await api("publish_queue_add", distributable.map((item, index) => ({
+        slot: slot === "alternate" ? (index % 2 === 0 ? "01" : "02") : slot, media_id:item.id, publish_plan:plans[item.id]
+      })));
+      setQueued(true);
+    } catch (e) {setError(String(e));}
+    finally {running.current = false; setBusy(false);}
+  }
   const unassigned = distributable.filter(item => !selected(item.id).length);
   const assignments = Object.fromEntries(phones.map(phone => [phone.slot,
     distributable.filter(item => selected(item.id).includes(phone.slot)).map(item => item.id)
@@ -79,7 +107,9 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
     {state?.error && <p className="notice error" role="alert">{state.error}</p>}
     {!state && !error && <p role="status">正在读取设备和分发记录…</p>}
     {receipt && <section aria-label="本次分发结果"><h3>本次{receipt.action}结果</h3><Receipt batch={receipt}/></section>}
-    {!history && !receiptId && <>
+    {(queued || receipt) && !history && <div className="row wrap">{queued && <span role="status">已加入待发队列</span>}
+      <Button onClick={goPublish}>前往技能大全核对发布 →</Button></div>}
+    {!history && !receiptId && !queued && <>
       <div className="overflow-x-auto"><table className="w-full text-left">
         <thead><tr><th className="p-2">已选成片（{items.length} 条）</th>
           {phones.map(phone => <th className="p-2 whitespace-nowrap" key={phone.slot}>{phone.slot} 号 iPhone
@@ -87,6 +117,9 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
         <tbody>{items.map(item => <tr key={item.id} className="border-t">
           <td className="p-2"><strong className="break-all" title={item.path}>{filename(item.path) || item.id}</strong>
             <small className="block muted">{item.project_name}</small>
+            {plans[item.id] && <details><summary>编辑发布计划 · {plans[item.id].title || "无标题"}</summary>
+              <fieldset disabled={busy}><PublishPlanEditor mediaId={item.id} plan={plans[item.id]} onChange={plan => setPlans(p => ({...p, [item.id]:plan}))}/></fieldset>
+            </details>}
             {committed(item.publication) ? <>
               <PublicationDestination publication={item.publication} />
               <small className="muted">{item.publication.status === "scheduled" ? "已定时" : "已发布"}成片不可再分发</small>
@@ -113,9 +146,13 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
       {!!crowded.length && <p className="notice error" role="alert">
         {crowded.map(p => p.slot + " 号").join("、")} iPhone 已选多条成片。「技能大全 → 抖音发布」每次每台手机仅支持 1 条待发视频，单台一次分发多条会导致自动发布阻塞。建议每台每次仅发 1 条，发完再发下一条。
       </p>}
-      <div className="row wrap"><Button disabled={!state || busy || !copies || !!unassigned.length} onClick={() => run(() => api("phone_distribution_start", assignments))}>
+      <div className="row wrap"><Button disabled={!plansReady || !state || busy || !copies || !!unassigned.length} onClick={() => run(() => api("phone_distribution_start", assignments, Object.fromEntries(distributable.map(i => [i.id, plans[i.id]]))))}>
         {busy ? "正在处理…" : `确认分发 · ${copies} 份至 ${Object.keys(assignments).length} 台手机`}</Button>
         {!!unassigned.length && <small>还有 {unassigned.length} 条成片待选手机</small>}</div>
+      <fieldset disabled={busy || !plansReady} className="row wrap"><legend>加入待发排期队列</legend>
+        <Button variant="outline" onClick={() => enqueue("alternate")}>交替分配给 01 / 02 号</Button>
+        {["01","02"].map(slot => <Button key={slot} variant="outline" onClick={() => enqueue(slot)}>全部排入 {slot} 号</Button>)}
+      </fieldset>
     </>}
     {history && <>
       {batches.filter(b => b.id !== receiptId).map(batch => <details key={batch.id} className="rounded-md border p-3">
@@ -151,6 +188,6 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
         </div>;
       })}
     </section>}
-    <div><Button variant="outline" disabled={busy} onClick={() => {setError(""); refresh().catch(e => setError(String(e)));}}>刷新设备与记录</Button></div>
+    <div><Button variant="outline" disabled={busy} onClick={() => {setError(""); setPlanAttempt(n => n+1); refresh().catch(e => setError(String(e)));}}>刷新设备与记录</Button></div>
   </div>;
 }

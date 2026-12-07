@@ -395,8 +395,16 @@ class DesktopAPI(WorkbenchMixin):
         return tags
 
     def douyin_publish_plan_defaults(self, media_id):
+        tags = self.douyin_default_hashtags()
+        if isinstance(media_id, list):
+            items = {item['id']: item for item in self.workbench_library()['items']}
+            if not all(isinstance(key, str) and key in items for key in media_id):
+                raise ValueError('成片清单已变化，请刷新')
+            return {key: self._plan_defaults(items[key], tags) for key in media_id}
+        return self._plan_defaults(self._library_item(media_id), tags)
+
+    def _plan_defaults(self, item, tags):
         from .publish_plan import suggested_plan
-        item = self._library_item(media_id)
         if item['kind'] != 'post':
             raise ValueError('请选择成片')
         sheet = {}
@@ -406,10 +414,32 @@ class DesktopAPI(WorkbenchMixin):
                 sheet = self._scene_store().at_revision(sheet_id, item.get('sheet_revision'))
             except FileNotFoundError:
                 pass
-        return suggested_plan(item['path'], sheet, self.douyin_default_hashtags())
+        return suggested_plan(item['path'], sheet, tags)
 
     def phone_distribution_resume(self, key, resend=False):
         return self._phone_distribution().resume(key, resend)
+
+    def publish_queue_state(self):
+        return self._phone_distribution().queue_state()
+
+    def publish_queue_add(self, entries):
+        library = {item['id']: item for item in self.workbench_library()['items']}
+        return self._phone_distribution().queue_add(entries, library)
+
+    def publish_queue_remove(self, entry_id):
+        return self._phone_distribution().queue_modify(entry_id)
+
+    def publish_queue_plan_save(self, entry_id, plan):
+        if not isinstance(plan, dict):
+            raise ValueError("发布计划格式无效")
+        return self._phone_distribution().queue_modify(entry_id, plan)
+
+    def publish_queue_reorder(self, slot, entry_ids):
+        return self._phone_distribution().queue_reorder(slot, entry_ids)
+
+    def publish_queue_dispatch_next(self, slots, expected_heads=None):
+        library = {item['id']: item for item in self.workbench_library()['items']}
+        return self._phone_distribution().queue_dispatch(slots, library, expected_heads)
 
     def douyin_publish_state(self):
         return self._douyin.state()
@@ -432,9 +462,23 @@ class DesktopAPI(WorkbenchMixin):
             raise
         return batch
 
-    def douyin_publish_start(self):
-        slots = list(self._douyin.distribution.bindings())
+    def douyin_publish_start(self, slots=None):
+        if slots is None:
+            slots = list(self._douyin.distribution.bindings())
         return self._start_douyin(self._douyin.begin, slots)
+
+    def douyin_probe_screens(self):
+        return self._douyin.probe_screens()
+
+    def douyin_publish_preview(self, batch_id, slot, kind):
+        path = self._douyin.preview_path(batch_id, slot, kind)
+        if path is None:
+            return None
+        from .media_server import MediaServer
+        with self.lock:
+            if not hasattr(self, '_media_server'):
+                self._media_server = MediaServer()
+            return self._media_server.register(path)
 
     def douyin_publish_confirm(self, batch_id, delete_after=False):
         return self._start_douyin(self._douyin.confirm, batch_id, delete_after)
