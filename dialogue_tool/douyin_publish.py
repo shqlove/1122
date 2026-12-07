@@ -28,6 +28,7 @@ from .workbench import read_json, save_json
 APPS = {"photos": "com.apple.mobileslideshow", "douyin": "com.ss.iphone.ugc.Aweme"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v"}
 CAPTURE_SUFFIXES = {".png", ".jpg", ".jpeg"}
+CAPTURE_FILE_TIMEOUT = 8
 FRESH_SECONDS = 90
 CLEANUP_ACTIVE = {"waiting", "checking", "matched", "confirming", "deletion_unknown"}
 _IMPORT_NAME = re.compile(r"tempVideo_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.(?:mp4|mov|m4v))?", re.I)
@@ -340,11 +341,19 @@ class DouyinPublish:
                         row.update(status="blocked", detail=unavailable, updated=time.time())
                 receipt = self._latest_distribution()
                 self._set_distribution_targets(rows, receipt)
+                for row in rows:
+                    if row["status"] == "running":
+                        self._preflight_screen(row, online[row["uid"]]["serial"])
                 batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
                          "distribution_batch_id": receipt["id"] if receipt else None,
                          "slots": [row["slot"] for row in rows], "rows": rows}
+                if all(row["status"] != "running" for row in rows):
+                    self._finish(batch, "")
                 self._save(batch)
-                self._active_id = batch["id"]
+                if batch["status"] == "finished":
+                    self._release()
+                else:
+                    self._active_id = batch["id"]
                 return self._public(batch)
             except BaseException:
                 self._release()
@@ -476,24 +485,32 @@ class DouyinPublish:
     def _capture(self, serial):
         # Inherit the workspace ACL. The separately running Xiaowei process
         # writes the screenshot and the workbench must be able to reopen it.
-        directory = self.root / ("capture-" + uuid.uuid4().hex[:12])
+        directory = self.root.resolve() / ("capture-" + uuid.uuid4().hex[:12])
         directory.mkdir()
         try:
-            request("screenFile", devices=serial, data={"savePath": str(directory)})
-            deadline = time.monotonic() + 8
+            try:
+                request("screenFile", devices=serial, data={"savePath": str(directory)})
+            except Exception as exc:
+                raise ValueError(f"效卫截图请求失败，请检查客户端和 Open API。{exc}") from exc
+            deadline = time.monotonic() + CAPTURE_FILE_TIMEOUT
+            saw_file = False
             while time.monotonic() < deadline:
                 for path in directory.iterdir():
                     if path.suffix.lower() not in CAPTURE_SUFFIXES or not path.is_file():
                         continue
+                    saw_file = True
                     try:
                         with Image.open(path) as source:
                             image = source.convert("RGB")
                         image.thumbnail((640, 1160))
                         return image
-                    except OSError:
+                    except (OSError, SyntaxError, Image.DecompressionBombError):
                         continue
                 time.sleep(.15)
-            raise ValueError("效卫未返回可读取的手机画面，请检查投屏和解锁状态")
+            if saw_file:
+                raise ValueError("画面异常：效卫已写出截图文件，但无法解码，请检查客户端自带截图")
+            raise ValueError(f"效卫已接受 screenFile，但 {CAPTURE_FILE_TIMEOUT} 秒内未返回截图文件。"
+                             "请在效卫中核对「截图到电脑」，必要时重新连接投屏")
         finally:
             try:
                 for path in directory.iterdir():
@@ -502,6 +519,22 @@ class DouyinPublish:
                 directory.rmdir()
             except OSError:
                 pass
+
+    def _preflight_screen(self, row, serial):
+        try:
+            image = self._capture(serial)
+            if min(image.size) < 32 or all(high - low <= 2 for low, high in image.getextrema()):
+                raise ValueError("画面异常：截图尺寸过小或接近纯色，请检查手机解锁状态和投屏画面")
+        except (ValueError, OSError) as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else f"工作台无法读取本地截图目录。{exc}"
+            try:
+                online = devices()
+            except Exception:
+                pass  # Preserve the capture error when connectivity cannot be rechecked.
+            else:
+                if row["uid"] not in online:
+                    detail = "手机离线，请重新连接并解锁"
+            row.update(status="blocked", detail=detail, updated=time.time())
 
     def screen(self, batch_id, slot):
         with self._mutex:
@@ -659,7 +692,7 @@ class DouyinPublish:
 
     @staticmethod
     def _is_generated(filename):
-        return bool(re.match(r"^第\d+组_(?:优云智算H3|即梦)_", filename or "", re.I))
+        return bool(re.match(r"^第\d+组_(?:优云智算H3|即梦|万相3\.0)_", filename or "", re.I))
 
     def _video_sources(self):
         local_paths = [Path(job["path"]) for job in self.distribution.jobs().values() if job.get("path")]

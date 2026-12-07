@@ -45,6 +45,19 @@ def test_timeout_then_reopen_verifies_before_resend(setup, monkeypatch):
     assert calls[-1] == ("uploadFile", "reconnected2")
 
 
+def test_slow_usb_write_verified_in_first_polling_window(setup, monkeypatch):
+    queue, lib, _ = setup
+    waits, requests = [], []
+    monkeypatch.setattr(phones.time, "sleep", waits.append)
+    monkeypatch.setattr(phones, "request", lambda action, **kwargs: requests.append(action))
+    monkeypatch.setattr(phones, "find_on_phone",
+                        lambda *_: "/DCIM/slow.mov" if sum(waits) >= 25 else None)
+    job, = queue.start({"01": "a"}, lib)
+    assert waits == [1, 2, 4, 6, 8, 8]
+    assert (job["phase"], job["remote"], job["attempts"]) == ("done", "/DCIM/slow.mov", 1)
+    assert requests == ["uploadFile"]
+
+
 def test_retry_only_after_negative_verification_and_explicit_request(setup, monkeypatch):
     queue, lib, _ = setup
     now = [1000]

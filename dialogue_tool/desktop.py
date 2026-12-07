@@ -399,6 +399,8 @@ class DesktopAPI(WorkbenchMixin):
         if not codex:
             raise ValueError('未找到 Codex，请在工作台设置里检查连接')
         batch = method(*args)
+        if batch['status'] == 'finished':
+            return batch
         worker = threading.Thread(target=run_batch, args=(self._douyin, batch, codex), daemon=True)
         try:
             worker.start()

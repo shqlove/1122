@@ -703,6 +703,14 @@ function Overview() {
     (view.filter === "single" && v.kind === "generation") || (view.filter === "assembly" && v.kind === "assembly") ||
     (view.filter === "ir_on" && v.context_ir === true) || (view.filter === "ir_off" && v.context_ir === false)));
   const pickedGroups = groups.filter((g: any) => view.picked.includes(g.id));
+  const blockedReasons = new Map<string, number>();
+  if (raw && view.videos.length) {
+    const byId = new Map(lib.items.map((v: any) => [v.id, v]));
+    for (const id of view.videos) {
+      const reason = postBlockedReason(byId.get(id));
+      if (reason) blockedReasons.set(reason, (blockedReasons.get(reason) || 0) + 1);
+    }
+  }
   const actionGroups = groupActionTarget ? [groupActionTarget] : pickedGroups;
   const closeGroupAction = () => {if(!operating){setBatchAction(null);setGroupActionTarget(null);}};
   const queueProjects = [...new Set(pickedGroups.map((g: any) => g.project_id))] as string[];
@@ -789,7 +797,8 @@ function Overview() {
       <div className="section-heading wrap"><h2>生成视频 <span>{filteredVideos.length} 条</span></h2><div className="row wrap">
         <Button variant="outline" onClick={() => act(async () => { const item = await api("qc_import_external"); if (item) { setQcId(item.id); await refresh(true); } })}>导入外部原片做质检</Button>
         <Button variant="ghost" onClick={() => change({videos: []})}>清空选择</Button>
-        <Button disabled={!view.videos.length || view.filter==="trash" || (raw && videos.some((v:any)=>view.videos.includes(v.id) && !postEligible(v)))} onClick={() => goPost(view.videos)}>选中 {view.videos.length} 条送后期</Button>
+        <Button disabled={!view.videos.length || view.filter==="trash" || blockedReasons.size > 0} onClick={() => goPost(view.videos)}>选中 {view.videos.length} 条送后期</Button>
+        {blockedReasons.size > 0 && <span role="status">无法批量送后期，请取消勾选以下条目：{Array.from(blockedReasons, ([reason, count]) => `${reason}（${count} 条）`).join("、")}</span>}
       </div></div>
       <BatchMediaActions ids={view.videos} clear={()=>change({videos:[]})} trash={view.filter==="trash"}/>
       <MediaGrid raw={raw} items={filteredVideos.slice(0, view.limit)} picked={view.videos} setPicked={(videos: string[]) => change({videos})} sourceLinks onDetails={setDetail} onQc={setQcId} />
@@ -1871,7 +1880,7 @@ function mediaTitle(v: any) {
 }
 
 function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, onQc, raw = false, sourceLinks = false }: any) {
-  const { play, act, goSource, lib } = useApp();
+  const { play, act, goSource, goPost, lib } = useApp();
   if (!items.length)
     return (
       <Empty
@@ -1960,6 +1969,7 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             )}
             {v.review_note && <p className="review-note">{v.review_note}</p>}
             {onQc && v.available && !v.trashed && <Button variant="outline" size="sm" onClick={() => onQc(v.id)}>逐句质检 / 救片与高清</Button>}
+            {raw && postEligible(v) && <Button size="sm" onClick={() => goPost([v.id])}>送后期</Button>}
             {sourceLinks && ["generation","assembly"].includes(v.kind) && <div className="row wrap">
               {!sceneMedia(v) && v.group_number > 0 && v.project_id !== "wan-text" && lib.projects.some((p: any) => p.id === v.project_id) &&
                 <Button variant="outline" size="sm" onClick={() => goSource(v, "generate")}>来源项目</Button>}
@@ -2006,11 +2016,19 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
   );
 }
 
+function postBlockedReason(v: any): string {
+  if (!v) return "记录已移除";
+  if (v.trashed) return "已移入回收站";
+  if (v.has_audio === false) return "没有音轨";
+  if (v.kind === "post") return v.source_path ? "" : "缺少来源原片";
+  if (bridgeKinds.includes(v.kind)) return v.available ? "" : "本地文件不可用";
+  if (v.kind !== "generation") return "不支持此视频类型";
+  if (v.archive_path || (v.model === wanModel && v.available)) return "";
+  return v.available ? "缺少归档原片" : "本地文件不可用";
+}
+
 function postEligible(v: any) {
-  if (v.trashed || v.has_audio === false) return false;
-  if (v.kind === "post") return !!v.source_path;
-  if (bridgeKinds.includes(v.kind)) return v.available;
-  return v.kind === "generation" && (!!v.archive_path || (v.model === wanModel && v.available));
+  return !postBlockedReason(v);
 }
 
 function dimensions(v: any) {
@@ -2038,7 +2056,7 @@ function postVersion(v: any) {
 function Post() {
   const { history, toggleHistory, lib, postIds, setPostIds, act, working } = useApp();
   const [scope, setScope] = useState("all"),
-    [filter, setFilter] = useState(postIds.length ? "all" : "pending2k"),
+    [chosenFilter, setFilter] = useState<string | null>(postIds.length ? "all" : null),
     [search, setSearch] = useState(""),
     [showParts, setShowParts] = useState(() => lib.items.some((v: any) => (v.assembly_id || v.segment?.count > 1) && postIds.includes(v.id))),
     [edit, setEdit] = useState<any>(null),
@@ -2072,17 +2090,24 @@ function Post() {
   }
   const postFor = (v: any) => v.kind === "post" ? v :
     postBySource.get(v.id) || postBySource.get(v.archive_path) || postBySource.get(v.path);
-  const items = candidates.filter((v: any) => {
-    const source = byId.get(v.source_id) || v;
-    if ((!showParts && (source.assembly_id || source.segment?.count > 1)) || !mediaScopeMatches(v, scope, scenes)) return false;
-    if (filter.includes("2k") && (v.source_kind || source.kind) !== "upscale") return false;
-    if (filter === "2k" && !is2K(v)) return false;
-    if (filter === "pending2k" && dimensions(v).short < 720) return false;
-    if (filter.startsWith("pending")) {
-      if (postFor(v)?.status === "complete") return false;
-      if (v.kind === "post" && (rawKeys.has(v.source_id) || rawKeys.has(v.source_path) ||
-          postBySource.get(v.source_path)?.id !== v.id)) return false;
-    }
+  const sourceFor = (v: any) => byId.get(v.source_id) || v;
+  const visible = candidates.filter((v: any) => {
+    const source = sourceFor(v);
+    return showParts || (!source.assembly_id && !(source.segment?.count > 1));
+  });
+  const pending = visible.filter((v: any) => postFor(v)?.status !== "complete" &&
+    (v.kind !== "post" || (!rawKeys.has(v.source_id) && !rawKeys.has(v.source_path) && postBySource.get(v.source_path)?.id === v.id)));
+  const isUpscale = (v: any) => (v.source_kind || sourceFor(v).kind) === "upscale";
+  const recommended = pending.filter((v: any) => isUpscale(v) && dimensions(v).short >= 720);
+  const fallback = !recommended.length && pending.length > 0;
+  const filter = chosenFilter ?? (fallback ? "pending" : "pending2k");
+  // Resolve the default once library rows arrive. Polling must not change the user's current list.
+  useEffect(() => {
+    if (chosenFilter === null && lib.items.length) setFilter(filter);
+  }, [chosenFilter, filter, lib.items.length]);
+  const versions = filter === "pending2k" ? recommended : filter === "pending" ? pending : visible;
+  const items = versions.filter((v: any) => {
+    if (!mediaScopeMatches(v, scope, scenes) || (filter === "2k" && !(isUpscale(v) && is2K(v)))) return false;
     return [v.project_name, postVersion(v), v.label, v.profile, v.path, v.source_path, v.archive_path]
       .some(value => String(value || "").toLowerCase().includes(search.trim().toLowerCase()));
   });
@@ -2139,6 +2164,7 @@ function Post() {
           <option value="2k">仅 2K 超清</option>
           <option value="all">全部可后期（含已完成）</option>
         </Select>
+        {filter === "pending" && fallback && <span className="muted">暂无待后期高清或超清衍生版，当前展示未超清原片等全部待后期视频。</span>}
         <Select aria-label="后期项目筛选" value={scope} onChange={(e: any) => {setScope(e.target.value); setPostIds([]);}}>
           <option value="all">全部项目与制作单</option>
           {Array.from(projects, ([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -2195,8 +2221,10 @@ function Post() {
         {!items.length && (
           <Empty
             title="当前筛选没有视频"
-            body="可切换到全部待后期，或调整片名和项目筛选。"
-          />
+            body="可查看全部待后期视频，或调整片名和项目筛选。"
+          >
+            <Button variant="outline" onClick={() => {setFilter("pending"); setScope("all"); setSearch(""); setPostIds([]);}}>查看全部待后期</Button>
+          </Empty>
         )}
       </div>
       <div className="sticky-actions">

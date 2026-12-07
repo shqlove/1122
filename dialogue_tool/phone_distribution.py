@@ -237,7 +237,7 @@ class PhoneDistribution:
             # An interruption from this point on must resume with verification first.
             mark("verify", "已开始提交，等待手机端核验")
             request("uploadFile", devices=target["serial"], data={"filePath": str(source), "fileType": 2})
-            for delay in (1, 2, 4, 6):
+            for delay in (1, 2, 4, 6, 8, 8):
                 time.sleep(delay)
                 match = find_on_phone(uid, job["size"], job["sha256"])
                 if match:

@@ -640,7 +640,7 @@ export function SceneQcPanel({
             </Button>
           </div>
         )}
-        {record.status === "approved" && !dirty && (
+        {record.status === "approved" && !dirty ? (
           <>
             <h4>先超清，再加字幕</h4>
             <div className="row wrap">
@@ -667,6 +667,11 @@ export function SceneQcPanel({
               <Button disabled={target.has_audio === false} onClick={() => addToPost(high?.id || targetId,true)}>立即前往后期</Button>
             </div>
           </>
+        ) : (
+          <p className="notice" role="status">
+            {record.status === "approved" ? "请先保存质检更改" : "请先将上方整体质检设为「已通过」并保存"}，即可加入后期清单或立即前往后期。
+            {target.has_audio !== false && "也可在原片库点击「送后期」直接预选此条。"}
+          </p>
         )}
         <p className="muted">单条超清可在质检通过后打开原片去 Wink，再回填高清版。批量处理请在原片库勾选视频并导出待超清包，保留文件名前八位编号，完成后选择 Wink 输出文件夹回填。</p>
       </section>

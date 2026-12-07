@@ -350,7 +350,8 @@ const assert = require("node:assert/strict");
                 return {
                   items: window.__postRows ? [...items, ...window.__postRows] : window.__wanLibrary ? [...items, ...['wan-text','p1'].map((id,i)=>({
                     ...items[0], id:'wan-raw-'+i, model:'wan3.0-video', project_id:id,
-                    project_name:'万相回归原片 '+i, context_ir:null, resolution:'480P', ratio:'adaptive'
+                    project_name:'万相回归原片 '+i, context_ir:null, resolution:'480P', ratio:'adaptive',
+                    archive_path:'', path:'wan-'+i+'.mp4', width:740, height:554, has_audio:i===0
                   }))] : window.__publishedFixture ? [...items, {...items[1],id:"published-post",group_number:2,path:"published.mp4",publication}]
                     : window.__overviewFixtures ? [...items.map(v => window.__assemblyFixture && v.kind === 'generation' ? {...v, project_id:'other', assembly_id:'assembly1'} : v), {id: "assembly1", kind: "assembly", project_id: "other", project_name: "另一集", label: "完整拼接", status: "downloaded", available: true, duration: 30, context_ir: false, parts: []}] : items,
                   groups: [{id: "p1:g1", project_id: "p1", project_name: "第一集", group_id: "g1", group_number: 1, person_a: "豪哥", generated: 1}, {id: "other:g1", project_id: "other", project_name: "另一集", group_id: "g1", group_number: 1, person_a: "黑衣男子", generated: 0}].map(g=>({...g,trashed:!!window.__trashGroups?.[g.id]})),
@@ -412,7 +413,12 @@ const assert = require("node:assert/strict");
                 if (Object.values(p.generation.tasks).every(t => ['downloaded', 'failed', 'canceled'].includes(t.status))) p.generation.tasks = {};
                 return {ready: true};
               }
-              if (name === "workbench_poster") return null;
+              if (name === "workbench_poster") {
+                if (!window.__posterSize) return null;
+                const canvas = document.createElement('canvas');
+                [canvas.width, canvas.height] = window.__posterSize;
+                return canvas.toDataURL();
+              }
               if (name === "workbench_captions")
                 return {
                   text: "1\n00:00:00,000 --> 00:00:01,000\n真实字幕\n",
@@ -543,6 +549,34 @@ const assert = require("node:assert/strict");
     await card.getByRole('button',{name:'恢复出历史'}).click();
     await page.getByLabel('显示已归档历史制作单').uncheck();
     await card.waitFor();
+    for (const size of [[640,480], [360,640], [640,360]]) {
+      await page.evaluate(size => { window.__posterSize = size; }, size);
+      for (const library of ['原片库','成片库']) {
+        await page.getByRole('button',{name:library,exact:true}).click();
+        const media = page.locator('.media-card');
+        const cover = media.locator('.video-cover');
+        const poster = media.locator('.poster img');
+        const checkbox = media.getByRole('checkbox');
+        await cover.scrollIntoViewIfNeeded();
+        await poster.waitFor();
+        assert.deepEqual(await poster.evaluate(async img => {
+          await img.decode();
+          return [img.naturalWidth, img.naturalHeight];
+        }), size);
+        const [coverBox,imageBox,checkboxBox,titleBox] = await Promise.all([
+          cover.boundingBox(),poster.boundingBox(),checkbox.boundingBox(),media.locator('.check-label strong').boundingBox()
+        ]);
+        for (const box of [coverBox,imageBox]) {
+          assert.ok(box.y + box.height <= Math.min(checkboxBox.y,titleBox.y), library+' 封面遮挡勾选区 '+size);
+        }
+        await checkbox.click();
+        assert.ok(await checkbox.isChecked());
+        if (library === '成片库') assert.ok(await page.getByRole('button',{name:'为所选 1 条成片选择手机'}).isEnabled());
+        await checkbox.click();
+      }
+    }
+    await page.evaluate(() => { delete window.__posterSize; });
+    console.log('PASS: 4:3, 9:16 and 16:9 poster bounds, checkbox clicks and phone selection');
     for (const [name,selector,filter,id] of [
       ['原片库','.media-card','素材项目筛选','p1'], ['我的任务','.task-row','任务来源项目','p1'],
       ['后期制作','.post-table .table-row','后期项目筛选','p1'], ['成片库','.media-card','成片项目或制作单筛选','p1']
@@ -1534,9 +1568,34 @@ const assert = require("node:assert/strict");
   await wanRaw.getByRole('button',{name:'提示词与素材'}).click();
   assert.doesNotMatch(await page.getByRole('dialog').innerText(), /Context-IR|第\s*0?1\s*组/);
   await page.keyboard.press('Escape');
+  const handoffStart = await page.evaluate(() => window.__calls.length);
+  await wanRaw.getByRole('checkbox').check();
+  await linkedWanRaw.getByRole('checkbox').check();
+  assert.ok(await page.getByRole('button',{name:'选中 2 条送后期',exact:true}).isDisabled());
+  await page.getByText(/无法批量送后期.*没有音轨（1 条）/).waitFor();
+  assert.equal(await linkedWanRaw.getByRole('button',{name:'送后期',exact:true}).count(),0);
+  await wanRaw.getByRole('button',{name:'送后期',exact:true}).click();
+  const postFilter = page.getByLabel('后期版本筛选');
+  assert.equal(await postFilter.inputValue(),'all');
+  const checkedRows = page.locator('.table-row').filter({has:page.locator('input:checked')});
+  assert.equal(await checkedRows.count(),1);
+  assert.match(await checkedRows.innerText(),/万相回归原片 0/);
+  await page.getByRole('button',{name:'清空选择',exact:true}).click();
+  await page.getByRole('button',{name:'原片库',exact:true}).click();
+  await page.getByRole('button',{name:'后期制作',exact:true}).click();
+  assert.equal(await postFilter.inputValue(),'pending');
+  await page.getByText(/当前展示未超清原片/).waitFor();
+  assert.match(await page.locator('.table-row').innerText(),/740×554/);
+  assert.equal(await checkedRows.count(),0);
+  await postFilter.selectOption('pending2k');
+  await page.getByRole('button',{name:'查看全部待后期'}).click();
+  assert.equal(await postFilter.inputValue(),'pending');
+  await page.locator('.table-row').filter({hasText:'万相回归原片 0'}).waitFor();
+  assert.ok(!await page.evaluate(n=>window.__calls.slice(n).some(c=>c[0]==='workbench_start_post'),handoffStart));
+  await page.getByRole('button',{name:'原片库',exact:true}).click();
   await page.evaluate(()=>{window.__wanLibrary=false;});
   await page.getByRole('button',{name:'刷新总览'}).click();
-  console.log('PASS: Wan raw cards link only to real projects and omit group and Context-IR labels');
+  console.log('PASS: Wan single-card handoff preselects only its row, mixed selection explains blockers, 480P fallback and empty-state switch never start post');
   await page.evaluate(() => {
     const base = {kind:'upscale', project_name:'换牌桌',project_id:'scene-abc',available:true,status:'downloaded',
                   width:2560,height:1440,duration:8,qc_status:'approved',group_number:0};
@@ -1553,7 +1612,6 @@ const assert = require("node:assert/strict");
   });
   await page.getByRole('button',{name:'刷新总览'}).click();
   await page.getByRole('button',{name:'后期制作',exact:true}).click();
-  const postFilter = page.getByLabel('后期版本筛选');
   assert.equal(await postFilter.inputValue(), 'pending2k');
   assert.equal(await page.locator('.table-row').count(),2);
   assert.equal(await page.locator('.table-row :checked').count(),0);
@@ -1628,6 +1686,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('button', {name:'导入外部原片做质检'}).click();
   const qc = page.getByRole('dialog');
   await qc.getByRole('heading', {name:'逐句复核台账'}).waitFor();
+  await qc.getByText(/请先将上方整体质检设为「已通过」并保存.*原片库点击「送后期」/).waitFor();
   await qc.getByRole('button', {name:'接头 3.00 秒'}).click();
   await qc.getByText('2.50 秒',{exact:true}).waitFor();
   await qc.getByRole('button', {name:'新增一句'}).click();
@@ -1640,7 +1699,9 @@ const assert = require("node:assert/strict");
   assert.equal(await qc.getByLabel('修音模型').inputValue(),'indextts2');
   assert.equal(await qc.getByLabel('原生语速').inputValue(),'1.2');
   await qc.getByLabel('整体质检').selectOption('approved');
+  await qc.getByText(/请先保存质检更改/).waitFor();
   await qc.getByRole('button', {name:'保存质检台账'}).click();
+  await qc.getByRole('button', {name:'立即前往后期'}).waitFor();
   await qc.getByRole('button', {name:'新增一句'}).click();
   await qc.getByLabel('选定台词',{exact:true}).nth(1).fill('好好听');
   await qc.getByLabel('应说人',{exact:true}).nth(1).fill('乙');

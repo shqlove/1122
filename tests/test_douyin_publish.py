@@ -87,6 +87,174 @@ def _distribution_receipt(publisher, batch_id, created, *assignments):
               {"id": batch_id, "action": "分发", "created": created, "rows": rows})
 
 
+@pytest.mark.parametrize(("output", "diagnosis"), [
+    ("missing", "未返回截图文件"), ("corrupt", "无法解码"),
+    ("black", "接近纯色"), ("tiny", "尺寸过小"), ("rejected", "截图请求失败"),
+])
+def test_desktop_preflight_finishes_before_worker_on_bad_capture(session, monkeypatch, output, diagnosis):
+    from dialogue_tool import desktop, settings
+
+    publisher, _ = session
+    save_json(publisher.distribution.queue, {"job": {
+        "uid": "stable-01", "file": "chosen.mp4", "phase": "done",
+        "remote": f"/DCIM/{VIDEO}", "sha256": MEDIA["media_sha256"],
+    }})
+    _distribution_receipt(publisher, "latest", 1, (SLOT, "job"))
+    calls = []
+
+    def capture(action, devices, data):
+        calls.append((action, devices))
+        path = Path(data["savePath"]) / "01.png"
+        if output == "corrupt":
+            path.write_bytes(b"incomplete PNG")
+        elif output == "black":
+            Image.new("RGB", (180, 360)).save(path)
+        elif output == "tiny":
+            Image.new("RGB", (1, 1)).save(path)
+        elif output == "rejected":
+            raise ValueError("连接已断开")
+
+    monkeypatch.setattr(publishing, "request", capture)
+    monkeypatch.setattr(publishing, "CAPTURE_FILE_TIMEOUT", .03)
+    monkeypatch.setattr(settings, "resolve_codex", lambda *_: "test-codex")
+    monkeypatch.setattr(desktop.threading, "Thread", lambda **_: pytest.fail("unexpected worker"))
+    api = object.__new__(desktop.DesktopAPI)
+    api._douyin, api._service = publisher, SimpleNamespace(config={})
+    batch = api.douyin_publish_start()
+
+    assert calls == [("screenFile", "live-01")]
+    assert batch["status"] == "finished"
+    failed, unassigned = batch["rows"]
+    assert failed["status"] == "blocked" and diagnosis in failed["detail"]
+    assert failed["target"]["filename"] == VIDEO
+    assert unassigned["status"] == "blocked" and "未给这台手机指定" in unassigned["detail"]
+    assert publisher.state()["batch"] == batch
+    assert not publisher.state()["busy"]
+
+
+def test_preflight_only_dispatches_phone_with_readable_frame(session, monkeypatch):
+    from dialogue_tool import douyin_agent
+
+    publisher, _ = session
+    capture = publishing.request
+    requests = []
+
+    def request(action, devices, data):
+        requests.append((action, devices))
+        if devices == "live-02":
+            return capture(action, devices, data)
+        raise OSError("disconnected")
+
+    monkeypatch.setattr(publishing, "request", request)
+    # 01 disappears between list and capture. 02 still has a usable frame.
+    online = publishing.devices()
+    listings = iter([online, {"stable-02": online["stable-02"]}])
+    monkeypatch.setattr(publishing, "devices", lambda: next(listings))
+    batch = publisher.begin(["01", "02"])
+    failed, healthy = batch["rows"]
+    assert failed["status"] == "blocked" and "手机离线" in failed["detail"]
+    assert healthy["status"] == "running"
+    assert requests == [("screenFile", "live-01"), ("screenFile", "live-02")]
+    assert not publisher._observations
+    dispatched = []
+    monkeypatch.setattr(douyin_agent, "_run_phone", lambda _p, _b, row, *_: dispatched.append(row["slot"]))
+    douyin_agent.run_batch(publisher, batch, "test-codex",
+                           client_factory=lambda *_: SimpleNamespace(close=lambda: None))
+    assert dispatched == ["02"]
+
+
+def test_preflight_waits_for_png_to_finish_without_second_request(session, monkeypatch):
+    publisher, _ = session
+    paths = []
+
+    def request(action, devices, data):
+        assert (action, devices) == ("screenFile", "live-01")
+        path = Path(data["savePath"]) / "01.png"
+        path.write_bytes(b"\x89PNG")
+        paths.append(path)
+
+    def finish_write(_delay):
+        image = Image.new("RGB", (180, 360), "black")
+        ImageDraw.Draw(image).rectangle((5, 5, 20, 10), fill="white")
+        image.save(paths[0])
+
+    monkeypatch.setattr(publishing, "request", request)
+    monkeypatch.setattr(publishing.time, "sleep", finish_write)
+    batch = publisher.begin([SLOT])
+    try:
+        assert len(paths) == 1
+        assert batch["rows"][0]["status"] == "running"
+    finally:
+        publisher.end(batch["id"])
+
+
+def test_preflight_skips_offline_and_published_targets(session, monkeypatch):
+    publisher, _ = session
+    online = publishing.devices()
+    monkeypatch.setattr(publishing, "devices", lambda: {"stable-02": online["stable-02"]})
+    monkeypatch.setattr(publishing, "request", lambda *a, **kw: pytest.fail("unexpected capture"))
+    _seed_other_publication(publisher, "published")
+    save_json(publisher.distribution.queue, {"job": {
+        "uid": "stable-02", "file": "chosen.mp4", "phase": "done",
+        "remote": f"/DCIM/{VIDEO}", "sha256": MEDIA["media_sha256"],
+    }})
+    _distribution_receipt(publisher, "latest", 1, ("02", "job"))
+    batch = publisher.begin(["01", "02"])
+    offline, published = batch["rows"]
+    assert offline["status"] == "blocked" and "手机离线" in offline["detail"]
+    assert published["status"] == "already_published"
+    assert batch["status"] == "finished"
+
+
+@pytest.mark.parametrize("channel, expected", [
+    ("优云智算H3", True), ("即梦", True), ("万相3.0", True), ("万相3x0", False),
+])
+def test_generated_channel_prefix(channel, expected):
+    assert publishing.DouyinPublish._is_generated(f"第01组_{channel}_测试_最终.mp4") is expected
+
+
+def test_wan_source_fallback_and_assigned_album_import(session, tmp_path, monkeypatch):
+    publisher, _ = session
+    path = tmp_path / "最终视频" / "批次" / "第01组_万相3.0_测试_最终.mp4"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"wan test video")
+    media = dict(filename=VIDEO, size=path.stat().st_size, media_sha256=publishing.file_digest(path))
+    expected = {"source": path.name, "generated": True}
+
+    # No distribution receipt yet: locate the local export by size and hash.
+    assert publisher._video_sources()[media["size"]] == [path]
+    assert publisher._source(media) == expected
+    assert not publisher._source(dict(media, media_sha256="00" * 32))["generated"]
+
+    def read_video(uid, filename):
+        assert uid == "stable-01"
+        if filename == ALBUM_NAME:
+            raise publishing._UnknownVideoName(filename)
+        assert filename == VIDEO
+        return dict(media)
+
+    monkeypatch.setattr(publishing, "_read_video", read_video)
+    monkeypatch.setattr(publishing, "settings", lambda: {})
+    monkeypatch.setattr(publisher, "_media_previews", lambda *_: (15, [{"filename": VIDEO}]))
+    save_json(publisher.distribution.queue, {"wan": {
+        "uid": "stable-01", "phase": "done", "file": path.name, "path": str(path),
+        "remote": f"/DCIM/{VIDEO}", "sha256": media["media_sha256"],
+    }})
+    _distribution_receipt(publisher, "latest", 1, (SLOT, "wan"))
+    batch = publisher.begin([SLOT])["id"]
+    try:
+        direct = publisher.verify_media(batch, SLOT, VIDEO)
+        offered = publisher.verify_media(batch, SLOT, ALBUM_NAME)
+        assert offered["needs_visual_match"]
+        candidate, = offered["candidates"]
+        confirmed = publisher.verify_media(batch, SLOT, ALBUM_NAME, candidate["filename"])
+        for item in (direct, candidate, confirmed):
+            assert item["source"] == path.name and item["generated"] is True
+            assert item["media_sha256"] == media["media_sha256"]
+    finally:
+        publisher.end(batch)
+
+
 def test_precheck_pins_most_recent_distribution_to_exact_phone_file(session, monkeypatch):
     publisher, _ = session
     save_json(publisher.distribution.queue, {
