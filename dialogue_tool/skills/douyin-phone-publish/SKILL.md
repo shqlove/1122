@@ -23,9 +23,9 @@ description: 在工作台的技能大全中，通过效卫核对每台已绑定 
 ## 3. 确认后填写并提交
 
 1. 调用 `phone_screen()` 获取截图与 observation_id，用 `phone_resume_prepared` 复核原选片页。按最新截图用 `phone_gesture` 点选片页和预览页的两次「下一步」，进入最终发布页。保留默认封面与原声。计划为空时沿用立即公开、文案留空的流程。
-2. 用当前截图定位标题、正文、话题输入位置，依次调用 `phone_input_text(observation_id, text, x, y)`。只输入用户确认过的原文，长字段从头按顺序分段，每段最多 45 字。插入后保持光标在已输入内容末尾，逐个录入话题并核对标签。每次输入后必须重新 `phone_screen()`，用 `phone_text_echo(observation_id, visible)` 如实报告文字是否完整回显。未写入时重新定位字段重试该段一次。连续两次未写入即停止，报告「文本框未写入预期文案，请检查手机是否切换为苹果自带输入法」。部分写入或重复粘贴且无法还原时记录 blocked。
-3. 有生成证据时，设置「添加自主声明 → 内容由 AI 生成」并核对回显。public 核对「公开 · 所有人可见」。draft 核对左下「存草稿」。scheduled 进入定时设置，选择确认计划的日期和分钟，回到最终页复核时间与公开范围。缺少所需设置、文字或时间回显时停止并说明阻塞。
-4. 收起键盘，截图核对全部字段和实际按钮。使用同一账号、USB 文件名、哈希与新截图编号调用 `phone_record(status="armed", ...)`。有计划时在 observed_plan 中逐项填写读到的 title、caption、hashtags、publish_mode、schedule_at。再取新截图，调用一次 `phone_submit`。public 与 scheduled 只点右下「发作品」，draft 只点左下「存草稿」。普通手势仅用于导航与复查。
+2. 用当前截图定位标题、正文和话题，依次调用 `phone_input_text(observation_id, text, x, y)`。点击标题或描述后，抖音会打开全屏文本编辑页，左上是「完成」，右上是红色「发布」。只输入用户确认过的原文，长字段从头按顺序分段，每段最多 45 字。插入后保持光标在已输入内容末尾，逐个录入话题并核对标签。每次输入后重新 `phone_screen()`，用 `phone_text_echo(observation_id, visible)` 如实报告文字是否完整回显。首次未回显时，再截图检查；文字已完整出现就用新截图补报 `visible=true`，仍未写入才重新定位并重试该段一次。连续两次未写入即停止，报告「文本框未写入预期文案，请检查手机是否切换为苹果自带输入法」。部分写入或重复粘贴且无法还原时记录 blocked。填完标题和正文、话题后先点左上「完成」，回主发布页核对设置。
+3. 有生成证据时，设置「添加自主声明 → 内容由 AI 生成」并核对回显。public 核对「公开 · 所有人可见」。scheduled 在主发布页下滑，进入「高级设置」，滑到最底部点「定时发布」，选择计划的日期和分钟，返回主发布页复核时间与公开范围。缺少所需设置、文字或时间回显时停止并说明阻塞。
+4. 收起键盘，在主发布页截图核对全部字段、封面和底栏入口。使用同一账号、USB 文件名、哈希与当前截图编号调用 `phone_record(status="armed", ...)`。有计划时在 observed_plan 中逐项填写读到的 title、caption、hashtags、publish_mode、schedule_at。再取新截图，按模式调用一次 `phone_submit`。public 与 scheduled 点右下「发作品」。draft 在旧版底栏直接点「存草稿」。新版底栏左下角显示「分享」时，先用 `phone_gesture(observation_id, kind="open_share", x, y)` 打开半屏面板，重新截图核对顶部封面和文案，再用这张截图调用 `phone_submit` 点第二排的「存草稿」。
 5. 提交后重新截图。public 通过同一账号作品列表、顺序与封面核实后登记 published，上传或审核中登记 reviewing。draft 打开草稿箱、核实刚保存的视频后登记 draft_saved。scheduled 在定时作品列表或成功提示核实目标与时间后登记 scheduled。将画面证据写进 detail 并绑定截图。结果不明时保留待核查，避免重复点击。
 
 手机原片清理由用户单独启动「技能大全 → 清理已发布原片」。

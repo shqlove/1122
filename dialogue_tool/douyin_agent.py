@@ -35,7 +35,7 @@ _PREFLIGHT = [
           {'filename': _TEXT, 'dcim_filename': _TEXT}, ['filename']),
 ]
 _GESTURE = _tool('gesture', '按最新截图操作当前手机。发作品只允许在确认后的 phone_submit 工具执行。',
-                 {'observation_id': _TEXT, 'kind': {'enum': ['tap', 'swipe_up', 'swipe_down']}, 'x': _COORD, 'y': _COORD,
+                 {'observation_id': _TEXT, 'kind': {'enum': ['tap', 'swipe_up', 'swipe_down', 'open_share']}, 'x': _COORD, 'y': _COORD,
                   'selecting_video': {'type':'boolean', 'description':'预检从账号进入抖音选片时传 true'}},
                  ['observation_id', 'kind'])
 _RESUME = _tool('resume_prepared', '复核选片页。若截图显示锁屏、密码或解锁界面，传 locked=true 保留预检并结束本轮。',
@@ -44,7 +44,7 @@ _INPUT = _tool('input_text', '聚焦最终页输入框，输入确认计划的�
                {'observation_id': _TEXT, 'text': {**_TEXT, 'maxLength': 45}, 'x': _COORD, 'y': _COORD})
 _ECHO = _tool('text_echo', '在输入后的新截图核对刚输入的一段是否完整回显。', {
     'observation_id': _TEXT, 'visible': {'type': 'boolean'}})
-_SUBMIT = _tool('submit', '按用户确认的模式提交一次：公开或定时点发作品，草稿点左下存草稿。',
+_SUBMIT = _tool('submit', '按用户确认的模式提交一次：公开或定时点发作品，草稿点底栏或分享面板内的存草稿。',
                 {'observation_id': _TEXT, 'x': _COORD, 'y': _COORD,
                  'account': _TEXT, 'video': _TEXT, 'media_sha256': _SHA})
 _CLEANUP = [
@@ -155,7 +155,7 @@ def _run_phone(publish, batch, row, client, instructions):
                     '按计划依次输入标题、正文和各话题，每段最长45字，每段后 phone_screen 并用 phone_text_echo 报告是否回显。'
                     '连续两次未写入即停止。核对 AI 声明、文案和模式；定时须设置并核对精确时间，公开须核对所有人可见。'
                     '用最新截图登记 armed，有计划时传 observed_plan。重新截图后按模式 phone_submit 一次，'
-                    '草稿只点左下存草稿并核对草稿箱，定时核对排期成功，公开核对作品页或审核状态。')
+                    '草稿按截图点底栏或分享面板内的存草稿并核对草稿箱，定时核对排期成功，公开核对作品页或审核状态。')
     inputs = [{'type': 'text', 'text': task + '\n本机记录：' + json.dumps(context, ensure_ascii=False)}]
     if mode == 'prepare' and row.get('usb_preverified'):
         for image in publish.prepare_images(batch['id'], row['slot']):

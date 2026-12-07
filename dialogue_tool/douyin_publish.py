@@ -62,6 +62,7 @@ def _screen_regions(image):
         "settings": (.025, .30, .975, .88),
         "actions": (.48, .89, .98, .965),
         "draft_action": (.02, .89, .48, .965),
+        "share_menu": (.02, .52, .98, .97),
         "picker_tile": (.005, .20, .33, .405),
         "picker_selection": (.005, .785, .30, .90),
     }.items():
@@ -245,7 +246,7 @@ class DouyinPublish:
             {k: v for k, v in row.items() if k not in {
                 "uid", "prepared_screen", "armed_screen", "cleanup_target", "cleanup_info_screen",
                 "cleanup_dialog_screen", "cleanup_fullscreen",
-                "copy_progress", "pending_text", "retry_text",
+                "copy_progress", "pending_text", "retry_text", "share_requested",
             }}
             for row in batch["rows"]
         ]}
@@ -308,8 +309,8 @@ class DouyinPublish:
                 "busy": analysis_running(self.root), "error": error}
 
     def probe_screens(self):
-        deadline = time.monotonic() + 1
-        slots, online, error = self._device_state(timeout=1)
+        deadline = time.monotonic() + 6
+        slots, online, error = self._device_state(timeout=2)
         if error:
             raise ValueError(error)
         def probe(pair):
@@ -708,19 +709,37 @@ class DouyinPublish:
         with self._mutex:
             batch, row = self._active(batch_id, slot)
             cleanup = row.get("cleanup_status") if self._cleanup_allowed(batch, row) else None
-            if not (batch["mode"] == "prepare" and row["status"] == "running" or
+            if kind == "open_share":
+                if (batch["mode"] != "publish" or row["status"] != "armed" or row.get("share_requested")
+                        or (row.get("publish_plan") or {}).get("publish_mode") != "draft"):
+                    raise ValueError("仅可在已核对的草稿发布页打开一次分享面板")
+            elif not (batch["mode"] == "prepare" and row["status"] == "running" or
                     batch["mode"] == "publish" and row["status"] in {"preparing_publish", "submission_unknown"} or
                     cleanup in {"checking", "matched", "deletion_unknown"}):
                 raise ValueError("请先核对已检查的选片页，或使用专用发布工具")
             target = self._target(row)
             observation = self._observation(slot, observation_id, target)
-            if kind == "tap":
+            if kind == "open_share":
+                x, y = self._coordinates(x, y)
+                if not (0 <= x <= 45 and 85 <= y <= 100):
+                    raise ValueError("请定位主发布页左下角的分享入口")
+                latest = self._capture(target[0])
+                regions = ("cover", "settings", "actions", "draft_action")
+                if (_red_fraction(latest, x, y) >= .10
+                        or not _matches_screen(row["armed_screen"], observation["screen"], regions)
+                        or not _matches_screen(row["armed_screen"], _screen_regions(latest), regions)):
+                    raise ValueError("分享入口已变化，请重新检查")
+                row["share_requested"] = True
+                self._save(batch)
+                data = {"type": "10", "x": str(x), "y": str(y)}
+            elif kind == "tap":
                 x, y = self._coordinates(x, y)
                 if (batch["mode"] == "prepare" and x < 52 and y >= 85
                         and _red_action_at(observation["image"], 75, y)):
                     raise ValueError("预检查不可点击发布页底部的存草稿按钮")
                 if (batch["mode"] == "publish" and row.get("next_taps", 0) >= 2
-                        and x < 52 and y >= 85):
+                        and (x < 52 and y >= 85
+                             or row.get("share_requested") and 15 <= x <= 45 and 78 <= y <= 96)):
                     raise ValueError("存草稿只可通过已确认的提交工具执行")
                 if cleanup == "checking":
                     if x >= 68 and (y <= 16 or y >= 80):
@@ -825,22 +844,24 @@ class DouyinPublish:
             self._observation(slot, observation_id, target)
             self._observations.pop(slot)
             request("pointerEvent", devices=target[0], data={"type": "10", "x": str(x), "y": str(y)})
-            time.sleep(.2)
+            time.sleep(.5)
             row["pending_text"] = text
             row["step"] = "typing_copy"
             self._save(batch)
             request("inputText", devices=target[0], data={"content": text})
+            time.sleep(min(2.2, .8 + len(text) * .05))
             return {"typed": text}
 
     def text_echo(self, batch_id, slot, observation_id, visible):
         with self._mutex:
             batch, row = self._active(batch_id, slot)
             if (batch["mode"] != "publish" or row["status"] != "preparing_publish"
-                    or not row.get("pending_text") or type(visible) is not bool):
+                    or type(visible) is not bool
+                    or not (row.get("pending_text") or (visible and row.get("retry_text")))):
                 raise ValueError("没有待截图核对的文字")
             self._observation(slot, observation_id, self._target(row))
             self._observations.pop(slot)
-            text = row.pop("pending_text")
+            text = row.pop("pending_text", None) or row["retry_text"]
             if visible:
                 row.pop("retry_text", None)
                 fields = copy_fields(row["publish_plan"])
@@ -1199,11 +1220,30 @@ class DouyinPublish:
             x, y = self._coordinates(x, y)
             plan = validate_plan(row.get("publish_plan") or {})
             draft = plan["publish_mode"] == "draft"
-            if not (89 <= y <= 97 and (3 <= x <= 45 if draft else 55 <= x <= 97)):
-                raise ValueError("提交位置不在已确认的「存草稿」区域" if draft else "提交位置不在已检查的底部「发作品」区域")
+            footer_draft = 3 <= x <= 45 and 89 <= y <= 97
+            menu_draft = 15 <= x <= 45 and 78 <= y <= 96
+            if draft and not (footer_draft or menu_draft):
+                raise ValueError("提交位置不在已确认的「存草稿」区域")
+            if not draft and not (55 <= x <= 97 and 89 <= y <= 97):
+                raise ValueError("提交位置不在已检查的底部「发作品」区域")
             target = self._target(row)
             observation = self._observation(slot, observation_id, target)
-            regions = ("cover", "settings", "actions", "draft_action") if draft else ("cover", "settings", "actions")
+            regions = ("cover", "settings", "actions")
+            share_panel = False
+            if draft:
+                image = observation["image"]
+                footer_visible = _red_action_at(image, 75, 93) or (footer_draft and _red_action_at(image, 75, y))
+                share_panel = row.get("share_requested") or not footer_visible
+            if share_panel:
+                menu_unchanged = row.get("share_requested") and _matches_screen(
+                    row["armed_screen"], observation["screen"], ("share_menu", "actions"))
+                if not menu_draft or menu_unchanged or _red_fraction(observation["image"], x, y) >= .10:
+                    raise ValueError("请重新核对分享面板中的「存草稿」位置")
+                regions = ("cover",)
+            elif draft:
+                if not footer_draft:
+                    raise ValueError("提交位置不在底栏「存草稿」区域")
+                regions += ("draft_action",)
             if not _matches_screen(row["armed_screen"], observation["screen"], regions):
                 raise ValueError("发布页与最终核对的截图不同，请重新检查")
             duplicate = self._duplicate(self.distribution._history(), row)
@@ -1217,9 +1257,15 @@ class DouyinPublish:
             target = self._target(row)
             self._observation(slot, observation_id, target)
             latest = self._capture(target[0])
-            valid_button = (_red_fraction(latest, x, y) < .10 and _red_action_at(latest, 75, y)
-                            if draft else _red_action_at(latest, x, y))
-            if not valid_button or not _matches_screen(row["armed_screen"], _screen_regions(latest), regions):
+            latest_screen = _screen_regions(latest)
+            if share_panel:
+                valid_button = (_red_fraction(latest, x, y) < .10
+                                and _matches_screen(observation["screen"], latest_screen, ("share_menu",)))
+            elif draft:
+                valid_button = _red_fraction(latest, x, y) < .10 and _red_action_at(latest, 75, y)
+            else:
+                valid_button = _red_action_at(latest, x, y)
+            if not valid_button or not _matches_screen(row["armed_screen"], latest_screen, regions):
                 raise ValueError("点击前发现发布页已变化，请重新检查")
             self._observations.pop(slot)
             row.update(status="submission_unknown", step="submitting", submitted=time.time(), updated=time.time(),

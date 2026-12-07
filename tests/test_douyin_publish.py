@@ -1,4 +1,6 @@
 from pathlib import Path
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -36,9 +38,13 @@ def session(tmp_path, monkeypatch):
         if action == "screenFile":
             image = Image.new("RGB", (200, 450), "white")
             draw = ImageDraw.Draw(image)
-            if fake.scene == "publish":
+            if fake.scene in {"publish", "share", "share_red"}:
                 draw.rectangle((38, 40, 160, 130), fill=fake.cover)
-                draw.rounded_rectangle((102, 412, 196, 439), radius=8, fill="#ff2852")
+                if fake.scene == "publish":
+                    draw.rounded_rectangle((102, 412, 196, 439), radius=8, fill="#ff2852")
+                else:
+                    draw.rectangle((0, 230, 200, 449), fill="#dddddd")
+                    draw.rectangle((40, 359, 60, 380), fill="red" if fake.scene == "share_red" else "white")
             elif fake.scene == "info":
                 draw.rectangle((20, 80, 180, 210), fill=fake.cover)
                 draw.rectangle((1, 230, 199, 425), fill="#444444")
@@ -321,9 +327,10 @@ def test_renamed_manual_media_recognized_by_manifest_digest(session, meta):
 
 
 @pytest.mark.parametrize(("mode", "outcome"), [("public", "published"), ("draft", "draft_saved"), ("scheduled", "scheduled")])
-def test_confirmed_plan_input_and_mode_specific_result(session, mode, outcome):
+def test_confirmed_plan_input_and_mode_specific_result(session, mode, outcome, monkeypatch):
     from datetime import datetime, timedelta
     publisher, fake = session
+    monkeypatch.setattr(publishing.time, "sleep", lambda _: None)
     plan = dict(title="标题", caption="一"*45 + "尾", hashtags=["#话题"], publish_mode=mode,
                 schedule_at=(datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d %H:%M") if mode == "scheduled" else "")
     batch_id = _final_page(publisher, plan)
@@ -370,8 +377,77 @@ def test_confirmed_plan_input_and_mode_specific_result(session, mode, outcome):
         assert match["status"] == outcome
 
 
-def test_text_requires_final_page_and_two_failed_echoes_stop_submission(session):
+def test_share_menu_draft_checks_cover_target_and_current_panel(session):
     publisher, fake = session
+    batch = _final_page(publisher, {"publish_mode": "draft"})
+    plan = publisher._load(batch)["rows"][0]["publish_plan"]
+    try:
+        with pytest.raises(ValueError, match="已核对"):
+            publisher.gesture(batch, SLOT, _observation(publisher, batch), "open_share", 8, 94)
+        publisher.record(batch, SLOT, "armed", "已核对主发布页", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                         _observation(publisher, batch), observed_plan=plan)
+        publisher.gesture(batch, SLOT, _observation(publisher, batch), "open_share", 8, 94)
+
+        def submit(observation, x=25, y=82):
+            return publisher.submit(batch, SLOT, observation, x, y, ACCOUNT, VIDEO, MEDIA["media_sha256"])
+
+        with pytest.raises(ValueError, match="分享面板"):
+            submit(_observation(publisher, batch))
+        fake.scene = "share"
+        with pytest.raises(ValueError, match="存草稿"):
+            submit(_observation(publisher, batch), 8, 94)
+        fake.scene = "share_red"
+        with pytest.raises(ValueError, match="存草稿"):
+            submit(_observation(publisher, batch))
+        fake.scene = "share"
+        old_cover, fake.cover = fake.cover, "black"
+        with pytest.raises(ValueError, match="截图不同"):
+            submit(_observation(publisher, batch))
+        fake.cover = old_cover
+        observed = _observation(publisher, batch)
+        fake.scene = "publish"
+        with pytest.raises(ValueError, match="已变化"):
+            submit(observed)
+        assert len(fake.taps) == 3
+        fake.scene = "share"
+        assert submit(_observation(publisher, batch))["status"] == "submission_unknown"
+        with pytest.raises(ValueError, match="尚未提交"):
+            submit(_observation(publisher, batch))
+        assert len(fake.taps) == 4 and fake.taps[-1] == {"type": "10", "x": "25.0", "y": "82.0"}
+    finally:
+        publisher.end(batch)
+
+
+def test_late_text_echo_confirms_without_a_second_paste(session, monkeypatch):
+    publisher, fake = session
+    title = "中文标题"
+    batch = _final_page(publisher, {"title": title})
+    plan = publisher._load(batch)["rows"][0]["publish_plan"]
+    waits = []
+    monkeypatch.setattr(publishing.time, "sleep", lambda delay: waits.append((delay, list(fake.texts))))
+    try:
+        publisher.input_text(batch, SLOT, _observation(publisher, batch), title, 12, 32)
+        assert waits == [(.5, []), (1.0, [title])]
+        before = _observation(publisher, batch)
+        publisher.text_echo(batch, SLOT, before, False)
+        with pytest.raises(ValueError, match="过期"):
+            publisher.text_echo(batch, SLOT, before, True)
+        fresh = _observation(publisher, batch)
+        with pytest.raises(ValueError, match="没有待截图"):
+            publisher.text_echo(batch, SLOT, fresh, False)
+        publisher.text_echo(batch, SLOT, fresh, True)
+        with pytest.raises(ValueError, match="没有待截图"):
+            publisher.text_echo(batch, SLOT, _observation(publisher, batch), True)
+        publisher.record(batch, SLOT, "armed", "已回显", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                         _observation(publisher, batch), observed_plan=plan)
+        assert fake.texts == [title]
+    finally:
+        publisher.end(batch)
+
+
+def test_text_requires_final_page_and_two_failed_echoes_stop_submission(session, monkeypatch):
+    publisher, fake = session
+    monkeypatch.setattr(publishing.time, "sleep", lambda _: None)
     _assigned_plan(publisher, {"title": "原文"})
     batch = publisher.begin([SLOT])["id"]
     with pytest.raises(ValueError, match="最终发布页"):
@@ -390,8 +466,9 @@ def test_text_requires_final_page_and_two_failed_echoes_stop_submission(session)
         publisher.end(batch)
 
 
-def test_identical_title_and_caption_each_require_confirmed_input(session):
+def test_identical_title_and_caption_each_require_confirmed_input(session, monkeypatch):
     publisher, _ = session
+    monkeypatch.setattr(publishing.time, "sleep", lambda _: None)
     batch = _final_page(publisher, {"title": "同文", "caption": "同文"})
     try:
         plan = publisher._load(batch)["rows"][0]["publish_plan"]
@@ -847,7 +924,7 @@ def test_probe_takes_one_readonly_frame_per_online_phone(session, monkeypatch):
 
     def capture(action, devices, data, timeout):
         actions.append((action, devices))
-        assert 0 < timeout <= 1
+        assert 0 < timeout <= 6
         if devices == "live-02":
             Image.new("RGB", (240, 480), "black").save(Path(data["savePath"]) / "screen.png")
         else:
@@ -862,6 +939,35 @@ def test_probe_takes_one_readonly_frame_per_online_phone(session, monkeypatch):
     monkeypatch.setattr(publishing, "devices", lambda **options: {})
     assert all(not r["online"] for r in publisher.probe_screens())
     assert len(actions) == 2 and not fake.taps and not publisher._batches() and not publisher._observations
+
+
+def test_probe_parallel_high_resolution_frames_share_six_second_budget(session, monkeypatch):
+    publisher, _ = session
+    sizes = {"live-01": (750, 1334), "live-02": (1125, 2436)}
+    frames = {serial: Image.new("RGB", size, "white") for serial, size in sizes.items()}
+    for frame in frames.values():
+        ImageDraw.Draw(frame).rectangle((5, 5, 200, 200), fill="black")
+    device_state = publisher._device_state
+    both_capturing = threading.Barrier(2)
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(publishing, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def devices(*, timeout):
+        assert timeout == 2
+        clock.now += .2
+        return device_state(timeout=timeout)
+
+    def capture(serial, *, timeout):
+        assert timeout == pytest.approx(5.8)
+        both_capturing.wait(timeout=2)
+        time.sleep(1.31 if serial == "live-02" else 1.0)
+        return frames[serial]
+
+    monkeypatch.setattr(publisher, "_device_state", devices)
+    monkeypatch.setattr(publisher, "_capture", capture)
+    results = publisher.probe_screens()
+    assert [(row["ok"], row["width"], row["height"]) for row in results] == [
+        (True, 750, 1334), (True, 1125, 2436)]
 
 
 def test_manual_cover_preview_and_lock_retry_keep_original_selection(session):

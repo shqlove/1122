@@ -27,7 +27,9 @@ export function PublishPlanEditor({plan, onChange, mediaId}: {plan: PublishPlan;
     finally {setLoading(false);}
   }
   return <fieldset disabled={loading} className="publish-plan">
-    <label>标题<input aria-label="标题" value={plan.title} onChange={e => onChange({...plan, title:e.target.value})}/></label>
+    <label>标题<input aria-label="标题" value={plan.title} onChange={e => onChange({...plan, title:e.target.value})}/>
+      <small>{Array.from(plan.title).length}/20 字，超出时抖音标题框会截断</small>
+    </label>
     <label>正文<textarea aria-label="正文" rows={2} value={plan.caption} onChange={e => onChange({...plan, caption:e.target.value})}/></label>
     <label>话题（空格分隔）<input value={tags} onChange={e => {setTags(e.target.value); onChange({...plan, hashtags:splitTags(e.target.value)});}}/></label>
     <div className="row wrap">
