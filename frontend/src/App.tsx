@@ -47,7 +47,7 @@ import { api, backendReady } from "./lib/api";
 import { VideoStudio, selectVideoSource, selectVideoSources, resumeVideoBatch, editVideoDraft, wanModel } from "./VideoStudio";
 import { MyTasks } from "./MyTasks";
 import { PhoneDistribution, type DistributionMedia } from "./PhoneDistribution";
-import { PublicationDestination } from "./Publication";
+import { committed, PublicationDestination } from "./Publication";
 import { DouyinPublish } from "./DouyinPublish";
 import { PublishedCleanup } from "./PublishedCleanup";
 import { VideoProgress } from "./VideoProgress";
@@ -2354,7 +2354,7 @@ function LibraryPage() {
       `${v.project_name} ${v.group_number} ${v.path || ""}`.toLowerCase().includes(search.trim().toLowerCase()),
   );
   const libraryById = new Map<string, DistributionMedia>(lib.items.map((item: DistributionMedia) => [item.id, item]));
-  const selectedPublished = picked.filter(id => libraryById.get(id)?.publication?.status === "published").length;
+  const selectedPublished = picked.filter(id => committed(libraryById.get(id)?.publication)).length;
   const countForPhone = picked.length - selectedPublished;
   return (
     <>
@@ -2390,7 +2390,7 @@ function LibraryPage() {
           <Send size={16} />为所选 {countForPhone} 条成片选择手机
         </Button>
         <Button variant="outline" onClick={() => setPhoneDialog({itemIds: [], history: true})}>分发记录</Button>
-        {!!selectedPublished && <small className="muted">{selectedPublished} 条成片已发布，已从手机分发范围排除。</small>}
+        {!!selectedPublished && <small className="muted">{selectedPublished} 条成片{picked.some(id => libraryById.get(id)?.publication?.status === "scheduled") ? "已发布或已定时" : "已发布"}，已从手机分发范围排除。</small>}
       </div>}
       {phoneDialog && <Modal title={phoneDialog.history ? "手机分发记录" : "选择接收手机"} description={phoneDialog.history ? "按操作时间查看每条成片的目标手机与处理结果。" : "逐条勾选接收手机，同一条成片可以发到两台。"} wide onClose={() => setPhoneDialog(null)}>
         <PhoneDistribution items={phoneDialog.itemIds.map(id => libraryById.get(id) || {id})} history={phoneDialog.history} />

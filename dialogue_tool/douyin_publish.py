@@ -21,6 +21,7 @@ from .project_run import AnalysisBusy, analysis_lock, analysis_running
 from .projects import file_digest
 from .providers import ProviderError, run
 from .publication_history import publication_message
+from .publish_plan import clean_text, copy_fields, validate_plan
 from .settings import desktop_directory, settings
 from .workbench import read_json, save_json
 
@@ -59,6 +60,7 @@ def _screen_regions(image):
         "cover": (.15, .075, .84, .29),
         "settings": (.025, .30, .975, .88),
         "actions": (.48, .89, .98, .965),
+        "draft_action": (.02, .89, .48, .965),
         "picker_tile": (.005, .20, .33, .405),
         "picker_selection": (.005, .785, .30, .90),
     }.items():
@@ -169,7 +171,7 @@ def _read_video(uid, filename):
 
 
 class DouyinPublish:
-    def __init__(self, workspace, *, postprocess_root=None):
+    def __init__(self, workspace, *, postprocess_root=None, library=None):
         self.distribution = PhoneDistribution(workspace, postprocess_root=postprocess_root)
         self.root = Path(workspace) / "douyin-publish"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -177,6 +179,9 @@ class DouyinPublish:
         self._active_id = None
         self._observations = {}
         self._media_candidates = {}
+        self._library = library
+        self._generated_files = None
+        self._prepare_images = {}
         self._cleanup_current = {}
         self._mutex = threading.RLock()
 
@@ -208,6 +213,7 @@ class DouyinPublish:
             {k: v for k, v in row.items() if k not in {
                 "uid", "prepared_screen", "armed_screen", "cleanup_target", "cleanup_info_screen",
                 "cleanup_dialog_screen", "cleanup_fullscreen",
+                "copy_progress", "pending_text", "retry_text",
             }}
             for row in batch["rows"]
         ]}
@@ -291,6 +297,8 @@ class DouyinPublish:
         self._active_id = None
         self._observations.clear()
         self._media_candidates.clear()
+        self._prepare_images.clear()
+        self._generated_files = None
         self._cleanup_current.clear()
         if lease is not None:
             lease.close()
@@ -344,6 +352,8 @@ class DouyinPublish:
                 for row in rows:
                     if row["status"] == "running":
                         self._preflight_screen(row, online[row["uid"]]["serial"])
+                        if row["status"] == "running" and row.get("target"):
+                            self._preverify(row)
                 batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
                          "distribution_batch_id": receipt["id"] if receipt else None,
                          "slots": [row["slot"] for row in rows], "rows": rows}
@@ -382,8 +392,15 @@ class DouyinPublish:
                 row.update(status="blocked", detail="最近分发的成片尚未在这台手机核验成功", updated=time.time())
                 continue
             source, filename, digest = job["file"], Path(job["remote"]).name, job["sha256"]
+            if job.get("publish_plan"):
+                try:
+                    row["publish_plan"] = validate_plan(job["publish_plan"])
+                except ValueError as exc:
+                    row.update(status="blocked", detail=str(exc), updated=time.time())
+                    continue
             row.update(source=source, video=filename, target={"job_id": job_id, "source": source,
-                       "filename": filename, "media_sha256": digest, "source_sha256": job.get("source_sha256")})
+                       "filename": filename, "media_sha256": digest,
+                       "source_sha256": job.get("source_sha256") or history.source_for(digest)})
             previous = history.find(digest, job.get("source_sha256"))
             if previous:
                 row.update(status="already_published" if previous["status"] == "published" else "blocked",
@@ -431,6 +448,7 @@ class DouyinPublish:
                 for row in batch["rows"]:
                     if row["status"] != "ready":
                         continue
+                    validate_plan(row.get("publish_plan", {}))
                     duplicate = self._duplicate(history, row, ready)
                     if duplicate:
                         self._block_duplicate(row, duplicate)
@@ -598,6 +616,12 @@ class DouyinPublish:
             observation = self._observation(slot, observation_id, target)
             if kind == "tap":
                 x, y = self._coordinates(x, y)
+                if (batch["mode"] == "prepare" and x < 52 and y >= 85
+                        and _red_action_at(observation["image"], 75, y)):
+                    raise ValueError("预检查不可点击发布页底部的存草稿按钮")
+                if (batch["mode"] == "publish" and row.get("next_taps", 0) >= 2
+                        and x < 52 and y >= 85):
+                    raise ValueError("存草稿只可通过已确认的提交工具执行")
                 if cleanup == "checking":
                     if x >= 68 and (y <= 16 or y >= 80):
                         raise ValueError("清理只处理单个核对过的原片，不能进入多选或直接点击垃圾桶")
@@ -676,28 +700,106 @@ class DouyinPublish:
             self._save(batch)
             return {"status": row["status"]}
 
+    def input_text(self, batch_id, slot, observation_id, text, x, y):
+        with self._mutex:
+            batch, row = self._active(batch_id, slot)
+            if batch["mode"] != "publish" or row["status"] != "preparing_publish" or row["next_taps"] < 2:
+                raise ValueError("只能在已确认的最终发布页输入文字")
+            plan = row.get("publish_plan") or {}
+            if not clean_text(text) or not 1 <= len(text) <= 45 or not any(text in field for field in copy_fields(plan)):
+                raise ValueError("每次仅可输入已确认文案中的 1–45 个字符")
+            if row.get("pending_text") or (row.get("retry_text") and row["retry_text"] != text):
+                raise ValueError("请先截图核对上一段输入，未回显时仅可重试该段")
+            x, y = self._coordinates(x, y)
+            if y >= 85:
+                raise ValueError("请点击文字输入框，避开底部提交区域")
+            target = self._target(row)
+            self._observation(slot, observation_id, target)
+            self._observations.pop(slot)
+            request("pointerEvent", devices=target[0], data={"type": "10", "x": str(x), "y": str(y)})
+            time.sleep(.2)
+            row["pending_text"] = text
+            self._save(batch)
+            request("inputText", devices=target[0], data={"content": text})
+            return {"typed": text}
+
+    def text_echo(self, batch_id, slot, observation_id, visible):
+        with self._mutex:
+            batch, row = self._active(batch_id, slot)
+            if (batch["mode"] != "publish" or row["status"] != "preparing_publish"
+                    or not row.get("pending_text") or type(visible) is not bool):
+                raise ValueError("没有待截图核对的文字")
+            self._observation(slot, observation_id, self._target(row))
+            self._observations.pop(slot)
+            text = row.pop("pending_text")
+            if visible:
+                row.pop("retry_text", None)
+                fields = copy_fields(row["publish_plan"])
+                progress = row.setdefault("copy_progress", [0] * len(fields))
+                for index, value in enumerate(fields):
+                    offset = progress[index]
+                    if value.startswith(text, offset):
+                        progress[index] += len(text)
+                        break
+            elif row.get("retry_text"):
+                row.update(status="blocked", detail="文本框未写入预期文案，请检查手机是否切换为苹果自带输入法",
+                           updated=time.time())
+            else:
+                row["retry_text"] = text
+            self._save(batch)
+            return {"status": row["status"], "visible": visible, "detail": row.get("detail")}
+
     def _source(self, file):
         digest = file["media_sha256"]
-        names = [job.get("file", "") for job in self.distribution.jobs().values() if job.get("sha256") == digest]
-        generated_name = next((name for name in names if self._is_generated(name)), "")
-        if generated_name:
-            return {"generated": True, "source": generated_name}
+        jobs = [job for job in self.distribution.jobs().values() if job.get("sha256") == digest]
+        for job in jobs:
+            if self._is_generated(job.get("file"), job):
+                return {"generated": True, "source": job["file"]}
+        known = self._generated_paths().get(digest)
+        if known:
+            return {"generated": True, "source": known.name}
         for path in (desktop_directory() / "最终视频").rglob("*.mp4"):
             try:
                 if self._is_generated(path.name) and path.stat().st_size == file["size"] and file_digest(path) == digest:
                     return {"generated": True, "source": path.name}
             except OSError:
                 continue
-        return {"generated": False, "source": next(iter(names), "")}
+        return {"generated": False, "source": jobs[0]["file"] if jobs else ""}
 
     @staticmethod
-    def _is_generated(filename):
+    def _is_generated(filename, metadata=None):
+        meta = metadata or {}
+        model = (meta.get("model") or "").lower()
+        if (meta.get("scene_sheet_id") or meta.get("qc_scene_sheet_id") or
+                model in {"wan3.0-video", "minimax-h3", "minimax-h3-lite", "dreamina"} or
+                model.startswith("seedance") or meta.get("provider") == "dreamina"):
+            return True
         return bool(re.match(r"^第\d+组_(?:优云智算H3|即梦|万相3\.0)_", filename or "", re.I))
+
+    def _generated_paths(self):
+        if self._generated_files is not None:
+            return self._generated_files
+        files = {}
+        if self._library:
+            for item in self._library()["items"]:
+                sha = item.get("output_sha256") or item.get("sha256")
+                if sha and item.get("path") and self._is_generated(Path(item["path"]).name, item):
+                    files[sha] = Path(item["path"])
+        else:
+            post_root = self.distribution.postprocess_root or settings().get("postprocess_root")
+            for path in (Path(post_root) / "batches").glob("*/manifest.json") if post_root else ():
+                for job in read_json(path).get("jobs", []):
+                    if (job.get("outputSha256") and job.get("output") and
+                            self._is_generated(Path(job.get("source") or "").name, {**job, **job.get("workbench", {})})):
+                        files[job["outputSha256"]] = Path(job["output"])
+        self._generated_files = files
+        return files
 
     def _video_sources(self):
         local_paths = [Path(job["path"]) for job in self.distribution.jobs().values() if job.get("path")]
+        linked_paths = set(self._generated_paths().values())
         local_paths.extend(path for path in (desktop_directory() / "最终视频").rglob("*.mp4")
-                           if self._is_generated(path.name))
+                           if path in linked_paths or self._is_generated(path.name))
         by_size = {}
         for path in dict.fromkeys(local_paths):
             try:
@@ -720,7 +822,7 @@ class DouyinPublish:
             raise ValueError("视频时长无效")
         images = []
         with TemporaryDirectory(prefix="video-", dir=self.root) as directory:
-            for seconds in (0, round(min(4, duration / 4), 2)):
+            for seconds in (0, 4 if duration > 4 else duration / 2):
                 frame = Path(directory) / f"frame-{seconds}.jpg"
                 result = run([ffmpeg, "-v", "error", "-nostdin", "-ss", str(seconds), "-i", str(path),
                               "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=320:-2",
@@ -767,7 +869,7 @@ class DouyinPublish:
             try:
                 duration, previews = self._media_previews(path, file["filename"], config)
                 if previews:
-                    candidates.append(dict(file, source=path.name, generated=self._is_generated(path.name),
+                    candidates.append(dict(file, source=path.name, generated=self._source(file)["generated"],
                                            duration_seconds=duration))
                     images.extend(previews)
             except (OSError, ValueError, ProviderError):
@@ -816,7 +918,8 @@ class DouyinPublish:
                 self._media_candidates.pop(slot)
             self._check_assigned_media(row, file["filename"], file["media_sha256"])
             row.update(filename=file["filename"], media_sha256=file["media_sha256"],
-                       source_sha256=self.distribution._history().source_for(file["media_sha256"]),
+                       source_sha256=(row.get("target") or {}).get("source_sha256") or
+                                     self.distribution._history().source_for(file["media_sha256"]),
                        album_filename=filename.strip(), video=file["filename"],
                        source=file["source"], generated=file["generated"],
                        detail="已回读相册视频，正在核对选片")
@@ -834,14 +937,31 @@ class DouyinPublish:
         file = _read_video(row["uid"], target["filename"])
         self._check_assigned_media(row, file["filename"], file["media_sha256"])
         job = self.distribution.jobs()[target["job_id"]]
-        path = Path(job["path"])
+        path = Path(job.get("path") or "")
         if not path.is_file() or file_digest(path) != file["media_sha256"]:
             raise ValueError("最近分发的本地成片已移动或修改，无法核对手机图库中的同一条视频")
         duration, images = self._media_previews(path, file["filename"], settings())
         if not images:
             raise ValueError("无法生成本次分发成片的参考图，请重新核对成片")
-        return dict(file, source=target["source"], generated=self._is_generated(target["source"]),
+        generated = self._is_generated(target["source"], job) or file["media_sha256"] in self._generated_paths()
+        return dict(file, source=target["source"], generated=generated,
                     duration_seconds=duration), images
+
+    def _preverify(self, row):
+        try:
+            file, images = self._assigned_candidate(row)
+        except (OSError, ValueError, ProviderError, ImportError) as exc:
+            row["detail"] = f"预核验未命中，请通过系统照片核对。{exc}"
+            return
+        if len(images) == 2:
+            row.update(file, video=file["filename"], source_sha256=row["target"].get("source_sha256"),
+                       usb_preverified=True, detail="USB 哈希已核对，待核对抖音账号与选片")
+            self._prepare_images[row["slot"]] = images
+
+    def prepare_images(self, batch_id, slot):
+        with self._mutex:
+            self._active(batch_id, slot)
+            return self._prepare_images[slot]
 
     @staticmethod
     def _duplicate(history, row, ready=()):
@@ -861,9 +981,12 @@ class DouyinPublish:
         row.update(status="blocked", duplicate_reason=reason, detail=detail, updated=time.time())
         return detail
 
-    def record(self, batch_id, slot, status, detail, account="", video="", media_sha256="", observation_id=""):
+    def record(self, batch_id, slot, status, detail, account="", video="", media_sha256="", observation_id="",
+               observed_plan=None):
         with self._mutex:
             batch, row = self._active(batch_id, slot)
+            plan = row.get("publish_plan") or {}
+            mode = plan.get("publish_mode", "public")
             if status == "ready":
                 if (batch["mode"] != "prepare" or row["status"] != "running" or not account.strip()
                         or video.strip().casefold() != row.get("filename", "").casefold()
@@ -885,6 +1008,14 @@ class DouyinPublish:
                         or media_sha256 != row["media_sha256"]):
                     raise ValueError("请核对已确认的账号和视频，并完成选片页、预览页的两次「下一步」")
                 observation = self._observation(slot, observation_id, self._target(row))
+                if plan:
+                    fields = copy_fields(plan)
+                    if fields or mode != "public":
+                        if (row.get("pending_text") or row.get("retry_text") or
+                                row.get("copy_progress", []) != [len(value) for value in fields]):
+                            raise ValueError("请分段填写并截图核对全部文案回显")
+                        if observed_plan != validate_plan(plan):
+                            raise ValueError("页面回显的文案、发布方式或时间与确认计划不一致")
                 row["armed_screen"] = observation["screen"]
             elif status == "blocked":
                 waiting_to_publish = batch["mode"] == "publish" and row["status"] == "ready"
@@ -894,9 +1025,12 @@ class DouyinPublish:
                     row["account"] = account.strip()
                 if row["status"] == "running" and video.strip():
                     row["video"] = video.strip()
-            elif status in {"published", "reviewing"}:
+            elif status in {"published", "reviewing", "draft_saved", "scheduled"}:
                 if batch["mode"] != "publish" or row["status"] != "submission_unknown":
                     raise ValueError("只能为本批次已提交的视频登记发布结果")
+                outcomes = {"draft": {"draft_saved"}, "scheduled": {"scheduled"}, "public": {"published", "reviewing"}}
+                if status not in outcomes[mode]:
+                    raise ValueError("提交结果与已确认发布方式不符")
                 if not detail.strip():
                     raise ValueError("请记录抖音显示的实际结果")
                 self._observation(slot, observation_id, self._target(row))
@@ -917,11 +1051,14 @@ class DouyinPublish:
                 raise ValueError("账号或视频与已确认的预检查结果不符")
             self._check_assigned_media(row, video.strip(), media_sha256)
             x, y = self._coordinates(x, y)
-            if not (55 <= x <= 97 and 89 <= y <= 97):
-                raise ValueError("提交位置不在已检查的底部「发作品」区域")
+            plan = validate_plan(row.get("publish_plan") or {})
+            draft = plan["publish_mode"] == "draft"
+            if not (89 <= y <= 97 and (3 <= x <= 45 if draft else 55 <= x <= 97)):
+                raise ValueError("提交位置不在已确认的「存草稿」区域" if draft else "提交位置不在已检查的底部「发作品」区域")
             target = self._target(row)
             observation = self._observation(slot, observation_id, target)
-            if not _matches_screen(row["armed_screen"], observation["screen"]):
+            regions = ("cover", "settings", "actions", "draft_action") if draft else ("cover", "settings", "actions")
+            if not _matches_screen(row["armed_screen"], observation["screen"], regions):
                 raise ValueError("发布页与最终核对的截图不同，请重新检查")
             duplicate = self._duplicate(self.distribution._history(), row)
             if duplicate:
@@ -934,7 +1071,9 @@ class DouyinPublish:
             target = self._target(row)
             self._observation(slot, observation_id, target)
             latest = self._capture(target[0])
-            if not _red_action_at(latest, x, y) or not _matches_screen(row["armed_screen"], _screen_regions(latest)):
+            valid_button = (_red_fraction(latest, x, y) < .10 and _red_action_at(latest, 75, y)
+                            if draft else _red_action_at(latest, x, y))
+            if not valid_button or not _matches_screen(row["armed_screen"], _screen_regions(latest), regions):
                 raise ValueError("点击前发现发布页已变化，请重新检查")
             self._observations.pop(slot)
             row.update(status="submission_unknown", submitted=time.time(), updated=time.time(),

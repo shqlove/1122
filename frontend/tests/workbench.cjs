@@ -926,6 +926,19 @@ const assert = require("node:assert/strict");
   await historicalReport.click();
   await publishConfirm.waitFor();
   assert.equal(await publishConfirm.isEnabled(), true);
+  for (const [mode, label, schedule] of [["draft", "存草稿", ""], ["scheduled", "定时发布", "2026-12-08 18:30"]]) {
+    await page.evaluate(([publish_mode, schedule_at]) => {
+      window.__douyinBatch.rows[0].publish_plan = {title:"测试标题", caption:"确认的正文", hashtags:["#认知"], publish_mode, schedule_at};
+    }, [mode, schedule]);
+    await page.getByRole("button", {name:"刷新设备",exact:true}).click();
+    await publishProgress.getByRole("button", {name:"确认"+label+" 1 台", exact:true}).waitFor();
+    const planLine = publishProgress.getByText(/标题 测试标题.*文案 确认的正文.*#认知/);
+    assert.ok((await planLine.innerText()).includes(label + (schedule ? " " + schedule : "")));
+    assert.equal(await publishConfirm.count(), 0);
+  }
+  await page.evaluate(() => { delete window.__douyinBatch.rows[0].publish_plan; });
+  await page.getByRole("button", {name:"刷新设备",exact:true}).click();
+  await publishConfirm.waitFor();
   await cleanupSkill.click();
   await page.waitForFunction(() => typeof window.__releaseCleanupStart === "function");
   assert.equal(await page.getByRole("button", {name:"抖音发布",exact:true,includeHidden:true}).isEnabled(), false);

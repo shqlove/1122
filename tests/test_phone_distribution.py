@@ -21,6 +21,22 @@ def setup(tmp_path, monkeypatch):
     return queue, library, online
 
 
+def test_distribution_validates_plans_before_transfer_and_snapshots_by_digest(setup, monkeypatch):
+    queue, library, online = setup
+    online.clear()
+    plan = {"title": "确认标题", "publish_mode": "draft", "hashtags": ["#话题"]}
+    with pytest.raises(ValueError, match="定时"):
+        queue.start({"01": "a", "02": "b"}, library, {"a": plan, "b": {"publish_mode": "scheduled"}})
+    assert not queue.jobs() and not queue.batches()
+    job, = queue.start({"01": "a"}, library, {"a": plan})
+    persisted = phones.PhoneDistribution(queue.root.parent).jobs()[job["id"]]
+    assert persisted["sha256"] == phones.file_digest(Path(library["a"]["path"]))
+    assert persisted["publish_plan"]["title"] == "确认标题"
+    assert queue.batches()[0]["rows"][0]["publish_plan"] == persisted["publish_plan"]
+    fresh, = queue.start({"01": "a"}, library)
+    assert "publish_plan" not in fresh
+
+
 def test_timeout_then_reopen_verifies_before_resend(setup, monkeypatch):
     queue, lib, online = setup
     online.pop("stable2")

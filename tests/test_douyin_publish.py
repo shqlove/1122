@@ -20,7 +20,7 @@ DELETE_VIDEO = (50, 84)
 
 @pytest.fixture
 def session(tmp_path, monkeypatch):
-    publisher = publishing.DouyinPublish(tmp_path)
+    publisher = publishing.DouyinPublish(tmp_path, postprocess_root=tmp_path / "post")
     save_json(publisher.distribution.root / "phones.json", {"01": "stable-01", "02": "stable-02"})
     monkeypatch.setattr(publishing, "devices", lambda: {
         "stable-01": {"serial": "live-01", "connectTime": 1},
@@ -28,7 +28,7 @@ def session(tmp_path, monkeypatch):
     })
     monkeypatch.setattr(publishing, "_read_video", lambda _uid, _filename: dict(MEDIA))
     monkeypatch.setattr(publishing, "desktop_directory", lambda: tmp_path)
-    fake = SimpleNamespace(cover="#986da1", info_name="IMG_0017.MOV", taps=[], before_tap=None, scene="publish")
+    fake = SimpleNamespace(cover="#986da1", info_name="IMG_0017.MOV", taps=[], texts=[], before_tap=None, scene="publish")
 
     def request(action, devices, data):
         assert devices in {"live-01", "live-02"}
@@ -55,6 +55,8 @@ def session(tmp_path, monkeypatch):
             fake.taps.append(data)
             if fake.before_tap:
                 fake.before_tap()
+        elif action == "inputText":
+            fake.texts.append(data["content"])
 
     monkeypatch.setattr(publishing, "request", request)
     return publisher, fake
@@ -211,6 +213,195 @@ def test_preflight_skips_offline_and_published_targets(session, monkeypatch):
 ])
 def test_generated_channel_prefix(channel, expected):
     assert publishing.DouyinPublish._is_generated(f"第01组_{channel}_测试_最终.mp4") is expected
+
+
+def _assigned_plan(publisher, plan=None, **extra):
+    job = dict(uid="stable-01", phase="done", file="改名成片.mp4", remote=f"/DCIM/{VIDEO}",
+               sha256=MEDIA["media_sha256"], source_sha256="cd" * 32, **extra)
+    if plan is not None:
+        job["publish_plan"] = plan
+    save_json(publisher.distribution.queue, {"assigned": job})
+    _distribution_receipt(publisher, "latest", 1, (SLOT, "assigned"))
+
+
+def test_fast_prepare_attaches_both_frames_to_initial_turn(session, qc_media, monkeypatch):
+    import base64
+    import io
+    from queue import Queue
+    from dialogue_tool import douyin_agent
+
+    publisher, fake = session
+    api, local, _ = qc_media
+    path = Path(local["path"])
+    digest = publishing.file_digest(path)
+    _assigned_plan(publisher, model="wan3.0-video", path=str(path))
+    jobs = publisher.distribution.jobs()
+    jobs["assigned"]["sha256"] = digest
+    save_json(publisher.distribution.queue, jobs)
+    usb = []
+    def read(uid, filename):
+        usb.append((uid, filename))
+        return dict(MEDIA, media_sha256=digest, size=path.stat().st_size)
+    monkeypatch.setattr(publishing, "_read_video", read)
+    monkeypatch.setattr(publishing, "settings", lambda: api._service.config)
+
+    class Client:
+        def __init__(self):
+            self.events = Queue()
+            self.events.put({"method": "turn/completed", "params": {"turn": {"id": "turn"}}})
+
+        def request(self, method, params):
+            if method == "thread/start":
+                return {"thread": {"id": "thread"}}
+            assert method == "turn/start"
+            inputs = params["input"]
+            assert '"duration_seconds": 6.0' in inputs[0]["text"] and 'phone_open(app="douyin")' in inputs[0]["text"]
+            assert [i["text"] for i in inputs[1:] if i["type"] == "text"] == ["参考帧 0 秒", "参考帧 4 秒"]
+            frames = [i["url"] for i in inputs if i["type"] == "image"]
+            assert len(set(frames)) == 2
+            for frame in frames:
+                with Image.open(io.BytesIO(base64.b64decode(frame.split(",", 1)[1]))) as image:
+                    assert image.format == "JPEG" and image.width == 320
+            return {"turn": {"id": "turn"}}
+
+    batch = publisher.begin([SLOT])
+    try:
+        row, = batch["rows"]
+        assert row["status"] == "running" and row["generated"] and row["source_sha256"] == "cd" * 32
+        assert row["filename"] == VIDEO and row["media_sha256"] == digest and "album_filename" not in row
+        douyin_agent._run_phone(publisher, batch, row, Client(), "mock")
+        assert usb == [("stable-01", VIDEO)] and not fake.taps
+        publisher.record(batch["id"], SLOT, "ready", "选片唯一", ACCOUNT, VIDEO, digest, _observation(publisher, batch["id"]))
+    finally:
+        publisher.end(batch["id"])
+
+
+def _final_page(publisher, plan):
+    _assigned_plan(publisher, plan)
+    batch_id = _prepare(publisher)
+    publisher.confirm(batch_id)
+    publisher.resume_prepared(batch_id, SLOT, _observation(publisher, batch_id))
+    for _ in range(2):
+        publisher.gesture(batch_id, SLOT, _observation(publisher, batch_id), "tap", *TARGET)
+    return batch_id
+
+
+def test_failed_usb_preverification_requires_matching_fallback_read(session, monkeypatch):
+    publisher, _ = session
+    _assigned_plan(publisher)
+    monkeypatch.setattr(publishing, "_read_video", lambda *_: dict(MEDIA, media_sha256="ee"*32))
+    batch = publisher.begin([SLOT])
+    try:
+        row, = batch["rows"]
+        assert row["status"] == "running" and not row.get("usb_preverified") and not row.get("media_sha256")
+        with pytest.raises(ValueError):
+            _record(publisher, batch["id"], "ready")
+        with pytest.raises(ValueError, match="不匹配最近分发"):
+            publisher.verify_media(batch["id"], SLOT, VIDEO)
+        monkeypatch.setattr(publishing, "_read_video", lambda *_: dict(MEDIA))
+        publisher.verify_media(batch["id"], SLOT, VIDEO)
+        _record(publisher, batch["id"], "ready")
+    finally:
+        publisher.end(batch["id"])
+
+
+@pytest.mark.parametrize("meta", [{"model":"wan3.0-video"}, {"model":"MiniMax-H3"}, {"provider":"dreamina"},
+                                  {"scene_sheet_id":"sheet"}])
+def test_renamed_manual_media_recognized_by_manifest_digest(session, meta):
+    publisher, _ = session
+    path = publisher.distribution.postprocess_root / "batches" / "external" / "manifest.json"
+    save_json(path, {"jobs":[{"output":"renamed.mp4", "source":"raw.mp4",
+                              "outputSha256":MEDIA["media_sha256"], "workbench":meta}]})
+    assert publisher._source(MEDIA) == {"generated": True, "source":"renamed.mp4"}
+    assert publisher._source(dict(MEDIA, media_sha256="ee"*32))["generated"] is False
+
+
+@pytest.mark.parametrize(("mode", "outcome"), [("public", "published"), ("draft", "draft_saved"), ("scheduled", "scheduled")])
+def test_confirmed_plan_input_and_mode_specific_result(session, mode, outcome):
+    from datetime import datetime, timedelta
+    publisher, fake = session
+    plan = dict(title="标题", caption="一"*45 + "尾", hashtags=["#话题"], publish_mode=mode,
+                schedule_at=(datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d %H:%M") if mode == "scheduled" else "")
+    batch_id = _final_page(publisher, plan)
+    try:
+        def arm(observed):
+            return publisher.record(batch_id, SLOT, "armed", "已读回", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                                    _observation(publisher, batch_id), observed_plan=observed)
+        with pytest.raises(ValueError, match="全部文案"):
+            arm(plan)
+        observation = _observation(publisher, batch_id)
+        for invalid in ("", "无关", "一"*46, "标\n题"):
+            with pytest.raises(ValueError):
+                publisher.input_text(batch_id, SLOT, observation, invalid, 10, 25)
+        with pytest.raises(ValueError, match="提交区域"):
+            publisher.input_text(batch_id, SLOT, observation, "标题", *TARGET)
+        for chunk in ("标题", "一"*45, "尾", "#话题"):
+            before = _observation(publisher, batch_id)
+            assert publisher.input_text(batch_id, SLOT, before, chunk, 10, 25) == {"typed": chunk}
+            with pytest.raises(ValueError, match="过期"):
+                publisher.text_echo(batch_id, SLOT, before, True)
+            publisher.text_echo(batch_id, SLOT, _observation(publisher, batch_id), True)
+        assert fake.texts == ["标题", "一"*45, "尾", "#话题"]
+        with pytest.raises(ValueError, match="回显"):
+            arm(dict(plan, caption="另一文案"))
+        arm(plan)
+        coords = (23, 94) if mode == "draft" else TARGET
+        incorrect = TARGET if mode == "draft" else (23, 94)
+        with pytest.raises(ValueError, match="区域"):
+            publisher.submit(batch_id, SLOT, _observation(publisher, batch_id), *incorrect, ACCOUNT, VIDEO, MEDIA["media_sha256"])
+        publisher.submit(batch_id, SLOT, _observation(publisher, batch_id), *coords, ACCOUNT, VIDEO, MEDIA["media_sha256"])
+        assert float(fake.taps[-1]["x"]) == coords[0]
+        with pytest.raises(ValueError, match="方式不符"):
+            _record(publisher, batch_id, "published" if mode != "public" else "draft_saved")
+        _record(publisher, batch_id, outcome)
+    finally:
+        publisher.end(batch_id)
+    history = publisher.distribution._history()
+    match = history.find("ef"*32, "cd"*32, published_only=True)
+    if mode == "draft":
+        assert match is None and history.find(MEDIA["media_sha256"]) is None
+        assert publisher.begin([SLOT])["rows"][0]["status"] == "running"
+        publisher.end(publisher._active_id)
+    else:
+        assert match["status"] == outcome
+
+
+def test_text_requires_final_page_and_two_failed_echoes_stop_submission(session):
+    publisher, fake = session
+    _assigned_plan(publisher, {"title": "原文"})
+    batch = publisher.begin([SLOT])["id"]
+    with pytest.raises(ValueError, match="最终发布页"):
+        publisher.input_text(batch, SLOT, _observation(publisher, batch), "原文", 12, 32)
+    publisher.end(batch)
+    batch = _final_page(publisher, {"title": "原文"})
+    try:
+        for _ in range(2):
+            publisher.input_text(batch, SLOT, _observation(publisher, batch), "原文", 12, 32)
+            result = publisher.text_echo(batch, SLOT, _observation(publisher, batch), False)
+        assert result["status"] == "blocked" and "苹果自带输入法" in result["detail"]
+        with pytest.raises(ValueError):
+            _submit(publisher, batch, "")
+        assert len(fake.taps) == 4
+    finally:
+        publisher.end(batch)
+
+
+def test_identical_title_and_caption_each_require_confirmed_input(session):
+    publisher, _ = session
+    batch = _final_page(publisher, {"title": "同文", "caption": "同文"})
+    try:
+        plan = publisher._load(batch)["rows"][0]["publish_plan"]
+        for index in range(2):
+            publisher.input_text(batch, SLOT, _observation(publisher, batch), "同文", 12, 30)
+            publisher.text_echo(batch, SLOT, _observation(publisher, batch), True)
+            if index == 0:
+                with pytest.raises(ValueError, match="全部文案"):
+                    publisher.record(batch, SLOT, "armed", "相同字段", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                                     _observation(publisher, batch), observed_plan=plan)
+        publisher.record(batch, SLOT, "armed", "均已回显", ACCOUNT, VIDEO, MEDIA["media_sha256"],
+                         _observation(publisher, batch), observed_plan=plan)
+    finally:
+        publisher.end(batch)
 
 
 def test_wan_source_fallback_and_assigned_album_import(session, tmp_path, monkeypatch):

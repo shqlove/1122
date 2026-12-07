@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .project_run import AnalysisBusy, analysis_lock
 from .projects import file_digest
+from .publish_plan import validate_plan
 from .publication_history import PublicationHistory, publication_message
 from .workbench import read_json, save_json
 
@@ -113,7 +114,7 @@ class PhoneDistribution:
         except AnalysisBusy as exc:
             raise ValueError("另一项手机分发正在执行，请稍后刷新记录") from exc
 
-    def start(self, assignments, library):
+    def start(self, assignments, library, publish_plans=None):
         slots = self.bindings()
         if not isinstance(assignments, dict) or not assignments or not assignments.keys() <= slots.keys():
             raise ValueError("请选择 01 或 02 号手机以及对应成片")
@@ -128,6 +129,10 @@ class PhoneDistribution:
                 if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
                     raise ValueError("每台目标手机至少需要选择一条成片")
                 selected.extend((slot, media_id) for media_id in dict.fromkeys(ids))
+            plans = {} if publish_plans is None else publish_plans
+            if not isinstance(plans, dict) or plans.keys() - {media_id for _, media_id in selected}:
+                raise ValueError("发布计划必须对应本次所选成片")
+            plans = {key: validate_plan(value) for key, value in plans.items()}
             for slot, media_id in selected:
                 item = library.get(media_id, {})
                 path = Path(item.get("path") or "")
@@ -152,8 +157,15 @@ class PhoneDistribution:
                                  "phase": "queued", "detail": "已排队", "attempts": 0, "sent": 0}
                 else:
                     jobs[key]["path"] = str(path.resolve())
+                    jobs[key]["file"] = path.name
                 if source_sha256:
                     jobs[key]["source_sha256"] = source_sha256
+                # A repeated distribution is a new instruction, even if USB already has these bytes.
+                jobs[key].pop("publish_plan", None)
+                if media_id in plans:
+                    jobs[key]["publish_plan"] = rows[-1]["publish_plan"] = plans[media_id]
+                if recorded_output == digest:
+                    jobs[key].update({k: item.get(k) for k in ("model", "provider", "scene_sheet_id", "qc_scene_sheet_id")})
             save_json(self.queue, jobs)
             batch_id = self._run_batch(jobs, rows, "分发", history=history)
             return [dict(jobs[row["job_id"]], batch_id=batch_id) for row in rows]

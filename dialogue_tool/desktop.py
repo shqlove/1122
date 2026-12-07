@@ -26,7 +26,7 @@ from .h3_errors import H3Error, failure
 from .settings import ROOT, settings
 from .project_run import analysis_running, workflow_lock
 from .assets import catalog, import_asset
-from .workbench import WorkbenchMixin
+from .workbench import WorkbenchMixin, read_json, save_json
 from .scene_sheet import SLOTS, SceneSheets, image_prompts, plan_segments
 
 
@@ -77,7 +77,8 @@ class DesktopAPI(WorkbenchMixin):
         self._migrate_media_trash()
         self._video_jobs()
         from .douyin_publish import DouyinPublish
-        self._douyin = DouyinPublish(service.projects.root, postprocess_root=self._post_root())
+        self._douyin = DouyinPublish(service.projects.root, postprocess_root=self._post_root(),
+                                    library=self.workbench_library)
 
     def _phone_distribution(self):
         from .phone_distribution import PhoneDistribution
@@ -274,7 +275,6 @@ class DesktopAPI(WorkbenchMixin):
 
     def workbench_legacy_nav(self, enabled=None):
         """Persist the navigation preference for desktop webviews without localStorage."""
-        from .workbench import read_json, save_json
         path = self._service.projects.root / 'workbench-show-legacy-nav.json'
         with self.lock:
             if enabled is not None:
@@ -381,9 +381,32 @@ class DesktopAPI(WorkbenchMixin):
     def phone_distribution_state(self):
         return self._phone_distribution().state()
 
-    def phone_distribution_start(self, assignments):
+    def phone_distribution_start(self, assignments, publish_plans=None):
         library = {item['id']: item for item in self.workbench_library()['items']}
-        return self._phone_distribution().start(assignments, library)
+        return self._phone_distribution().start(assignments, library, publish_plans)
+
+    def douyin_default_hashtags(self, tags=None):
+        from .publish_plan import hashtags
+        path = self._douyin.root / 'default-hashtags.json'
+        if tags is None:
+            return hashtags(read_json(path)) if path.exists() else []
+        tags = hashtags(tags)
+        save_json(path, tags)
+        return tags
+
+    def douyin_publish_plan_defaults(self, media_id):
+        from .publish_plan import suggested_plan
+        item = self._library_item(media_id)
+        if item['kind'] != 'post':
+            raise ValueError('请选择成片')
+        sheet = {}
+        sheet_id = item.get('qc_scene_sheet_id') or item.get('scene_sheet_id')
+        if sheet_id:
+            try:
+                sheet = self._scene_store().at_revision(sheet_id, item.get('sheet_revision'))
+            except FileNotFoundError:
+                pass
+        return suggested_plan(item['path'], sheet, self.douyin_default_hashtags())
 
     def phone_distribution_resume(self, key, resend=False):
         return self._phone_distribution().resume(key, resend)

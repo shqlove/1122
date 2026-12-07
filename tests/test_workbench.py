@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -39,6 +40,46 @@ def wb(tmp_path):
     api = DesktopAPI(service)
     yield api, p, root, source, output
     api.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_state_read_retries_temporary_sharing_error(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    save_json(path, {"status": "ready"})
+    original = Path.read_text
+    attempts = []
+    def read(path, **kwargs):
+        attempts.append(path)
+        if len(attempts) == 1:
+            raise PermissionError("sharing violation")
+        return original(path, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read)
+    assert read_json(path) == {"status": "ready"}
+    assert attempts == [path, path]
+
+
+@pytest.mark.parametrize("field", ["source", "output"])
+def test_orphan_wan_and_qc_sheet_linkage_and_plan_defaults(wb, field):
+    from dialogue_tool import wan_video
+    api, _, root, source, output = wb
+    workspace = api._service.projects.root
+    sheet = api.scene_save(dict(name="01_第一部", revision=0, source_copy={"final": "钱是赚出来的！还有第二句。"}))
+    sha = "ab"*32
+    save_json(workspace / "scene-qc" / "external.json", {"sha256": sha, "scene_sheet_id": sheet["id"]})
+    path = root / "batches" / "batch1" / "manifest.json"
+    manifest = read_json(path)
+    job = manifest["jobs"][0]
+    job.update(source=str(source.with_name("独立原片.mp4")), sourceSha256=sha)
+    job[field] = str(Path(job[field]).with_name("独立桥接_万相3.0_电影.mp4"))
+    save_json(path, manifest)
+    item = next(i for i in api.workbench_library()["items"] if i["kind"] == "post")
+    assert not item["source_id"] and item["model"] == wan_video.MODEL and item["qc_scene_sheet_id"] == sheet["id"]
+    assert api.douyin_default_hashtags() == []
+    assert api.douyin_default_hashtags(["认知", "#逻辑", "#认知"]) == ["#认知", "#逻辑"]
+    assert read_json(workspace / "douyin-publish" / "default-hashtags.json") == ["#认知", "#逻辑"]
+    plan = api.douyin_publish_plan_defaults(item["id"])
+    assert plan == dict(title="第一部", caption="钱是赚出来的！", hashtags=["#认知", "#逻辑"], publish_mode="public", schedule_at="")
+    assert api._douyin._source({"media_sha256": job["outputSha256"], "size": output.stat().st_size})["generated"]
 
 
 def test_history_links_and_acceptance_are_distinct(wb):

@@ -45,7 +45,15 @@ def bridge_path(root, item, channel, checksum):
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    path = Path(path)
+    for attempt in range(4):
+        try:
+            return json.loads(path.read_text(encoding='utf-8-sig'))
+        except PermissionError:
+            # On Windows a reader can briefly lose access during an atomic replace.
+            if os.name != 'nt' or attempt == 3:
+                raise
+            time.sleep(.02 * (attempt + 1))
 
 
 def save_json(path, value):
@@ -361,20 +369,41 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
             if item['kind'] in BRIDGE_KINDS and item.get('sha256'):
                 assembly_sources.setdefault(item['sha256'], item)
         from .publication_history import PublicationHistory
+        from . import wan_video
+        qc_sheets = None
         manifests = [manifest for _, manifest in self._post_manifests()]
-        lineages = {job['outputSha256']: job['sourceSha256'] for manifest in manifests
-                    for job in manifest.get('jobs', []) if job.get('outputSha256') and job.get('sourceSha256')}
+        lineages = {job['outputSha256']: job.get('sourceSha256') or job.get('source_sha256') for manifest in manifests
+                    for job in manifest.get('jobs', []) if job.get('outputSha256')}
         publications = PublicationHistory(self._service.projects.root, lineages=lineages)
         for manifest in manifests:
             for job in manifest.get('jobs', []):
                 linkage = job.get('workbench', {})
+                source_sha = job.get('sourceSha256') or job.get('source_sha256')
                 parent = (source_ids.get(linkage.get('item_id')) or source_links.get(str(Path(job['source']).resolve()).casefold())
-                          or assembly_sources.get(job.get('sourceSha256'), {}))
+                          or assembly_sources.get(source_sha, {}))
                 key = f"post:{manifest['id']}:{job['id']}"
                 quality = job.get('quality', {})
                 review = reviews.get(key, {})
                 accepted = review.get('accepted') and review.get('sha256') == job.get('outputSha256')
                 output = Path(job.get('output') or '')
+                model = parent.get('model') or linkage.get('model') or job.get('model')
+                sheet_id = parent.get('scene_sheet_id') or linkage.get('scene_sheet_id') or job.get('scene_sheet_id')
+                qc_sheet = parent.get('qc_scene_sheet_id')
+                if not model and any('万相3.0' in name for name in (output.name, Path(job['source']).name)):
+                    model = wan_video.MODEL
+                if not parent and source_sha and has_ledgers:
+                    if qc_sheets is None:
+                        qc_sheets = {}
+                        for path in qc.folder.glob('*.json'):
+                            try:
+                                record = read_json(path)
+                            except (OSError, ValueError):
+                                continue
+                            if isinstance(record, dict) and record.get('sha256') and record.get('scene_sheet_id'):
+                                qc_sheets.setdefault(record['sha256'].lower(), set()).add(record['scene_sheet_id'])
+                    matches = qc_sheets.get(source_sha.lower(), set())
+                    if len(matches) == 1:
+                        qc_sheet = next(iter(matches))
                 if accepted:
                     stat = output.stat() if output.is_file() else None
                     accepted = bool(stat and review.get('file_size') == stat.st_size and review.get('mtime_ns') == stat.st_mtime_ns)
@@ -385,14 +414,15 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               int((re.search(r'第(\d+)组', Path(job['source']).name) or [None, '0'])[1]),
                               'group_ids': parent.get('group_ids') or linkage.get('group_ids'),
                               'source_id': parent.get('id'), 'source_path': job['source'],
-                              'scene_sheet_id': parent.get('scene_sheet_id'), 'model': parent.get('model'),
+                              'scene_sheet_id': sheet_id, 'sheet_revision': parent.get('sheet_revision'), 'model': model,
+                              'provider': parent.get('provider') or linkage.get('provider') or job.get('provider'),
                               'source_kind': parent.get('kind'), 'qc_status': parent.get('qc_status'),
-                              'qc_scene_sheet_id': parent.get('qc_scene_sheet_id'),
+                              'qc_scene_sheet_id': qc_sheet,
                               'width': job.get('media', {}).get('width') or parent.get('width'),
                               'height': job.get('media', {}).get('height') or parent.get('height'),
                               'resolution': parent.get('resolution'),
-                              'source_sha256': job.get('sourceSha256'), 'output_sha256': job.get('outputSha256'),
-                              'publication': publications.find(job.get('outputSha256'), job.get('sourceSha256')),
+                              'source_sha256': source_sha, 'output_sha256': job.get('outputSha256'),
+                              'publication': publications.find(job.get('outputSha256'), source_sha),
                               'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'),
                               'path': job.get('output'), 'available': bool(job.get('output') and Path(job['output']).is_file()),
                               'duration': job.get('media', {}).get('duration'),

@@ -1,7 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 
 export type Publication = {
-  status: "published" | "pending";
+  status: "published" | "pending" | "scheduled";
   slot?: string;
   account?: string;
   published_at?: number;
@@ -19,11 +19,15 @@ const cleanupLabels: Record<string, string> = {
   deleted: "已移至「最近删除」",
 };
 
+export function committed(publication?: Publication): publication is Publication & {status: "published" | "scheduled"} {
+  return publication?.status === "published" || publication?.status === "scheduled";
+}
+
 export function PublicationDestination({ publication, details = false }: { publication: Publication; details?: boolean }) {
   return <div className="grid min-w-0 gap-1">
     <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
       <Badge variant={publication.status === "published" ? "secondary" : "outline"}>
-        {publication.status === "published" ? "已发布" : "发布待核验"}
+        {{published: "已发布", scheduled: "已定时", pending: "发布待核验"}[publication.status]}
       </Badge>
       {publication.slot && <span>{publication.slot} 号 iPhone</span>}
       {publication.account && <span className="min-w-0 break-all">抖音账号 {publication.account}</span>}

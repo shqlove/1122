@@ -8,6 +8,7 @@ import { api } from "./lib/api";
 type Mode = "prepare" | "publish";
 type Phone = { slot: string; suffix: string; online: boolean };
 type Result = {
+  publish_plan?: { title: string; caption: string; hashtags: string[]; publish_mode: "public" | "draft" | "scheduled"; schedule_at: string };
   slot: string; status: string; account?: string; video?: string; source?: string; detail?: string; updated?: number;
 };
 type Batch = {
@@ -15,6 +16,7 @@ type Batch = {
   confirmable?: boolean;
 };
 type PublishState = { phones: Phone[]; batch: Batch | null; error: string; busy?: boolean };
+const modeLabels = {public: "公开发布", draft: "存草稿", scheduled: "定时发布"};
 
 const labels: Record<string, string> = {
   running: "检查中",
@@ -25,6 +27,8 @@ const labels: Record<string, string> = {
   submission_unknown: "已尝试提交 · 待核查",
   already_published: "已发布过",
   published: "已发布",
+  scheduled: "已定时",
+  draft_saved: "已存草稿",
   reviewing: "已提交 · 审核中",
   blocked: "暂不可发布",
   offline: "离线",
@@ -32,6 +36,7 @@ const labels: Record<string, string> = {
 };
 
 function PublishRow({ row }: { row: Result }) {
+  const plan = row.publish_plan;
   const isBlocked = ["blocked", "failed", "offline", "stale"].includes(row.status);
   const hasDetails = row.source || row.updated || (!isBlocked && (row.detail?.length ?? 0) > 45);
   const summary = <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
@@ -59,6 +64,10 @@ function PublishRow({ row }: { row: Result }) {
         </time>}
       </div>
     </details> : summary}
+    {plan && <p className="text-xs break-all">
+      {modeLabels[plan.publish_mode]} {plan.schedule_at}
+      {plan.title && ` · 标题 ${plan.title}`}{plan.caption && ` · 文案 ${plan.caption}`}{plan.hashtags.length > 0 && ` · ${plan.hashtags.join(" ")}`}
+    </p>}
   </li>;
 }
 
@@ -133,7 +142,10 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
 
   const phones = state?.phones ?? [];
   const onlineCount = phones.filter(phone => phone.online).length;
-  const readyCount = batch?.rows.filter(row => row.status === "ready").length ?? 0;
+  const ready = batch?.rows.filter(row => row.status === "ready") ?? [];
+  const readyCount = ready.length;
+  const modes = new Set(ready.map(row => row.publish_plan?.publish_mode ?? "public"));
+  const confirmAction = modes.size === 1 ? modeLabels[ready[0].publish_plan?.publish_mode ?? "public"] : "按清单执行";
   const busy = ownBusy || phoneBusy || peerBusy || awaitingCleanupState;
   const canConfirm = batch?.mode === "prepare" && batch.status === "finished" && batch.confirmable !== false && readyCount > 0;
   const reportOpen = !!batch && (publishRunning || openReportId === batch.id);
@@ -203,7 +215,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
               {batch && canConfirm && <div className="flex flex-wrap items-center gap-2 border-t pt-2">
                 <Button size="sm" disabled={busy || !!refreshError}
                   onClick={() => void run(() => api("douyin_publish_confirm", batch.id))}>
-                  确认公开发布 {readyCount} 台
+                  确认{confirmAction} {readyCount} 台
                 </Button>
               </div>}
             </>}

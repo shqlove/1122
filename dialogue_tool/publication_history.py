@@ -1,13 +1,14 @@
 """Read durable Douyin submissions and map post-production re-exports to their source."""
 
-import json
 import re
 from pathlib import Path
 
 from .settings import settings
+from .workbench import read_json
 
 
-_ACTIVE_PUBLICATIONS = {"published", "reviewing", "submission_unknown"}
+_COMMITTED = {"published", "scheduled"}
+_ACTIVE_PUBLICATIONS = _COMMITTED | {"reviewing", "submission_unknown"}
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -15,15 +16,13 @@ def _digest(value):
     return value.lower() if isinstance(value, str) and _SHA256.fullmatch(value) else ""
 
 
-def _read(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
 def publication_message(record):
     slot = f'{record["slot"]} 号手机' if record.get("slot") else "手机编号未记录"
     account = f'抖音账号「{record["account"]}」' if record.get("account") else "抖音账号未记录"
     if record["status"] == "published":
         return f"已有这条视频的提交记录（{slot}，{account}），已发布，请勿再次分发或发布"
+    if record["status"] == "scheduled":
+        return f"已有这条视频的提交记录（{slot}，{account}），已定时发布，请勿再次分发或发布"
     return f"已有这条视频的提交记录（{slot}，{account}），发布结果待核对，请勿再次发布"
 
 
@@ -37,14 +36,14 @@ class PublicationHistory:
             post_root = Path(postprocess_root or settings()["postprocess_root"])
             for path in (post_root / "batches").glob("*/manifest.json"):
                 try:
-                    manifest = _read(path)
+                    manifest = read_json(path)
                 except (OSError, ValueError):
                     # A manifest may be changing; preserved output bytes still deduplicate.
                     continue
                 if isinstance(manifest, dict) and isinstance(manifest.get("jobs"), list):
                     for job in manifest["jobs"]:
                         if isinstance(job, dict):
-                            self._add_lineage(job.get("outputSha256"), job.get("sourceSha256"))
+                            self._add_lineage(job.get("outputSha256"), job.get("sourceSha256") or job.get("source_sha256"))
         else:
             for output, source in lineages.items():
                 self._add_lineage(output, source)
@@ -52,7 +51,7 @@ class PublicationHistory:
         jobs_path = workspace / "phone-distribution" / "jobs.json"
         if jobs_path.is_file():
             try:
-                jobs = _read(jobs_path)
+                jobs = read_json(jobs_path)
             except (OSError, ValueError):
                 # Publication records and manifest provenance are independent of the queue.
                 pass
@@ -66,7 +65,7 @@ class PublicationHistory:
         cleanup = {}
         for path in (workspace / "douyin-publish" / "batches").glob("*.json"):
             try:
-                batch = _read(path)
+                batch = read_json(path)
             except (OSError, ValueError) as exc:
                 raise ValueError("无法读取抖音发布历史，请先核对发布记录") from exc
             if not isinstance(batch, dict) or not isinstance(batch.get("rows"), list):
@@ -86,7 +85,7 @@ class PublicationHistory:
         self._records = {}
         for row in published_rows:
             record = {
-                "status": "published" if row["status"] == "published" else "pending",
+                "status": row["status"] if row["status"] in _COMMITTED else "pending",
                 "slot": row.get("slot") or "",
                 "account": row.get("account") or "",
                 "published_at": row.get("updated") or row.get("submitted") or None,
@@ -114,7 +113,7 @@ class PublicationHistory:
     @staticmethod
     def _priority(record):
         stamp = record["published_at"]
-        return record["status"] == "published", stamp if isinstance(stamp, (int, float)) else 0
+        return record["status"] in _COMMITTED, stamp if isinstance(stamp, (int, float)) else 0
 
     def source_for(self, output_sha256):
         sources = self._lineages.get(_digest(output_sha256), ())
@@ -131,6 +130,6 @@ class PublicationHistory:
     def find(self, output_sha256, source_sha256=None, *, published_only=False):
         matches = (self._records[key] for key in self.identity(output_sha256, source_sha256) if key in self._records)
         record = max(matches, key=self._priority, default=None)
-        if record is None or (published_only and record["status"] != "published"):
+        if record is None or (published_only and record["status"] not in _COMMITTED):
             return None
         return dict(record)

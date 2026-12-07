@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { api } from "./lib/api";
-import { PublicationDestination, type Publication } from "./Publication";
+import { committed, PublicationDestination, type Publication } from "./Publication";
 
 export type DistributionMedia = { id: string; path?: string; project_name?: string; available?: boolean; trashed?: boolean; publication?: Publication };
 type Phone = { slot: string; suffix: string; online: boolean };
@@ -62,7 +62,7 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
   const batches = state?.batches || [];
   const selected = (id: string) => choices[id] || [];
   const distributable = items.filter(item =>
-    item.publication?.status !== "published" && item.available && !item.trashed && /\.mp4$/i.test(item.path || "")
+    !committed(item.publication) && item.available && !item.trashed && /\.mp4$/i.test(item.path || "")
   );
   const distributableIds = new Set(distributable.map(item => item.id));
   const unassigned = distributable.filter(item => !selected(item.id).length);
@@ -87,9 +87,9 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
         <tbody>{items.map(item => <tr key={item.id} className="border-t">
           <td className="p-2"><strong className="break-all" title={item.path}>{filename(item.path) || item.id}</strong>
             <small className="block muted">{item.project_name}</small>
-            {item.publication?.status === "published" ? <>
+            {committed(item.publication) ? <>
               <PublicationDestination publication={item.publication} />
-              <small className="muted">已发布成片不可再分发</small>
+              <small className="muted">{item.publication.status === "scheduled" ? "已定时" : "已发布"}成片不可再分发</small>
             </> : !distributableIds.has(item.id) && <small>该成片不可分发，请返回重新选择</small>}
           </td>
           {phones.map(phone => <td className="p-2" key={phone.slot}><label className="check-label">
@@ -133,12 +133,12 @@ export function PhoneDistribution({ items, history }: { items: DistributionMedia
     {(history || receipt) && pendingJobs.length > 0 && <section aria-label="待处理分发任务">
       <h3>待处理任务</h3>
       {pendingJobs.map(job => {
-        const published = job.publication?.status === "published";
+        const published = committed(job.publication);
         return <div className="py-2" key={job.id}>
           <span className="break-all">{job.file} → {job.slot} 号 · {job.detail}</span>
           {published && <>
             <PublicationDestination publication={job.publication} />
-            <small className="muted">已发布成片不可再分发</small>
+            <small className="muted">{job.publication.status === "scheduled" ? "已定时" : "已发布"}成片不可再分发</small>
           </>}
           <div className="row">
             {(!published || job.phase === "verify" || job.phase === "missing") &&
