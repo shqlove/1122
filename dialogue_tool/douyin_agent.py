@@ -164,7 +164,7 @@ def _run_phone(publish, batch, row, client, instructions):
     turn = client.request('turn/start', {'threadId': thread, 'model': AGENT_MODEL, 'effort': effort,
                                          'environments': [], 'input': inputs})['turn']['id']
     tools = {tool['name']: tool for tool in catalog}
-    deadline = time.monotonic() + 420
+    deadline = time.monotonic() + (600 if mode == 'publish' else 420)
     while time.monotonic() < deadline:
         try:
             event = client.events.get(timeout=1)

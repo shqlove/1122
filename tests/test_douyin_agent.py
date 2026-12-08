@@ -1,4 +1,5 @@
-from queue import Queue
+from queue import Empty, Queue
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,6 +29,23 @@ def test_phone_tasks_use_phase_effort_and_scoped_tools(mode):
     names = {tool['name'] for tool in thread['dynamicTools']}
     for tool in ('phone_input_text', 'phone_text_echo', 'phone_submit'):
         assert (tool in names) == (mode == 'publish')
+
+
+@pytest.mark.parametrize(('mode', 'timeout'), [('publish', 600), ('prepare', 420), ('cleanup', 420)])
+def test_phone_interrupts_at_phase_timeout(monkeypatch, mode, timeout):
+    start = 100
+    clock = Mock()
+    clock.monotonic.side_effect = [start, start + timeout - 0.01, start + timeout]
+    monkeypatch.setattr(douyin_agent, 'time', clock)
+    client = Mock()
+    client.request.side_effect = [{'thread': {'id': 'thread'}}, {'turn': {'id': 'turn'}}, {}]
+    client.events.get.side_effect = Empty
+
+    with pytest.raises(TimeoutError):
+        douyin_agent._run_phone(None, {'mode': mode}, {'slot': '01'}, client, 'test skill')
+
+    client.events.get.assert_called_once_with(timeout=1)
+    client.request.assert_called_with('turn/interrupt', {'threadId': 'thread', 'turnId': 'turn'}, timeout=10)
 
 
 def test_publication_stays_independent_of_cleanup_even_for_a_legacy_batch(monkeypatch):
