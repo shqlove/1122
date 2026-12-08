@@ -289,20 +289,23 @@ class PhoneDistribution:
             jobs = self.jobs()
             if key not in jobs:
                 raise ValueError("分发记录不存在")
-            job = jobs[key]
-            history = self._history()
-            publication = self._published(history, job)
-            if publication and (resend or job["phase"] == "queued"):
-                raise ValueError(publication_message(publication))
-            row = {"job_id": key, "slot": job["slot"], "suffix": job["uid"][-6:],
-                   "file": job["file"], "source": job["path"], "result": "registered"}
-            if job.get("queue_entry_id"):
-                row["queue_entry_id"] = job["queue_entry_id"]
-            action = "复核后补传" if resend else ("继续分发" if job["phase"] == "queued" else "复核手机")
-            batch_id = self._run_batch(jobs, [row], action, resend, history=history)
-            return dict(job, batch_id=batch_id)
+            return self._resume_locked(jobs, key, resend, history=self._history())
 
-    def _run_batch(self, jobs, rows, action, resend=False, *, history):
+    def _resume_locked(self, jobs, key, resend, *, history):
+        job = jobs[key]
+        publication = self._published(history, job)
+        if publication and (resend or job["phase"] == "queued"):
+            raise ValueError(publication_message(publication))
+        row = {"job_id": key, "slot": job["slot"], "suffix": job["uid"][-6:],
+               "file": job["file"], "source": job["path"], "result": "registered"}
+        if job.get("queue_entry_id"):
+            row["queue_entry_id"] = job["queue_entry_id"]
+        action = "复核后补传" if resend else ("继续分发" if job["phase"] == "queued" else "复核手机")
+        batch_id = self._run_batch(jobs, [row], action, resend, history=history,
+                                   verify_only=not resend and job["phase"] != "queued")
+        return dict(job, batch_id=batch_id)
+
+    def _run_batch(self, jobs, rows, action, resend=False, *, history, verify_only=False):
         batch = {"id": uuid.uuid4().hex, "created": time.time(), "action": action, "rows": rows}
         path = self.root / "batches" / (batch["id"] + ".json")
         save_json(path, batch)
@@ -310,7 +313,7 @@ class PhoneDistribution:
             job = jobs[row["job_id"]]
             already_done = job["phase"] == "done"
             before = job["attempts"]
-            self._process(jobs, job["id"], resend, history=history)
+            self._process(jobs, row["job_id"], resend, history=history, verify_only=verify_only)
             result = job["phase"]
             if already_done:
                 result = "skipped_record"
@@ -324,7 +327,7 @@ class PhoneDistribution:
             save_json(path, batch)
         return batch["id"]
 
-    def _process(self, jobs, key, resend=False, *, history):
+    def _process(self, jobs, key, resend=False, *, history, verify_only=False):
         job = jobs[key]
         if job["phase"] == "done":
             return
@@ -341,9 +344,10 @@ class PhoneDistribution:
             uid = self.bindings()[job["slot"]]
             if uid != job["uid"]:
                 raise ValueError("设备绑定已变化，请核对原手机")
-            target = devices().get(uid)
-            if not target:
-                raise ValueError("手机离线，请连接原手机后继续")
+            if not verify_only:
+                target = devices().get(uid)
+                if not target:
+                    raise ValueError("手机离线，请连接原手机后继续")
             match = find_on_phone(uid, job["size"], job["sha256"])
             if match:
                 verified(match)
@@ -352,9 +356,9 @@ class PhoneDistribution:
             if publication:
                 mark(job["phase"], "手机暂未找到匹配文件。" + publication_message(publication))
                 return
-            if job["attempts"]:
+            if verify_only or job["attempts"]:
                 ready = time.time() - job["sent"] >= 120
-                if not (resend and ready and job["phase"] == "missing"):
+                if verify_only or not (resend and ready and job["phase"] == "missing"):
                     mark("missing" if ready else "verify", "手机暂未找到匹配文件。请检查相册权限后复核")
                     return
             source = Path(job["path"])
@@ -365,7 +369,7 @@ class PhoneDistribution:
             # An interruption from this point on must resume with verification first.
             mark("verify", "已开始提交，等待手机端核验")
             request("uploadFile", devices=target["serial"], data={"filePath": str(source), "fileType": 2})
-            for delay in (1, 2, 4, 6, 8, 8):
+            for delay in (2, 3, 5, 6, 8, 10, 12, 14, 15):
                 time.sleep(delay)
                 match = find_on_phone(uid, job["size"], job["sha256"])
                 if match:
@@ -373,4 +377,4 @@ class PhoneDistribution:
                     return
             mark("verify", "效卫已受理，手机暂未检出成片。请检查 Panda Helper 照片权限后复核")
         except Exception as exc:
-            mark("verify" if job["attempts"] else "queued", str(exc) or type(exc).__name__)
+            mark("verify" if verify_only or job["attempts"] else "queued", str(exc) or type(exc).__name__)

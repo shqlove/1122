@@ -7,6 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from dialogue_tool import douyin_publish as publishing
+from dialogue_tool import phone_distribution
 from dialogue_tool.workbench import read_json, save_json
 
 
@@ -536,7 +537,8 @@ def test_wan_source_fallback_and_assigned_album_import(session, tmp_path, monkey
         publisher.end(batch)
 
 
-def test_precheck_pins_most_recent_distribution_to_exact_phone_file(session, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_precheck_pins_most_recent_distribution_to_exact_phone_file(session, monkeypatch, legacy):
     publisher, _ = session
     save_json(publisher.distribution.queue, {
         "old": {"uid": "stable-02", "file": "previous.mp4", "phase": "done", "remote": "/DCIM/IMG_0001.MOV",
@@ -544,13 +546,15 @@ def test_precheck_pins_most_recent_distribution_to_exact_phone_file(session, mon
         "new": {"uid": "stable-01", "file": "chosen.mp4", "phase": "done", "remote": f"/DCIM/{VIDEO}",
                 "sha256": MEDIA["media_sha256"]},
     })
-    _distribution_receipt(publisher, "older", 1, ("02", "old"))
-    _distribution_receipt(publisher, "latest", 2, ("01", "new"))
+    _distribution_receipt(publisher, "first", 1, ("01", "new"))
+    _distribution_receipt(publisher, "second", 2, ("02", "old"))
+    first, second = publisher.state()["phones"]
+    assert [(p["target_status"], p["target_file"], p["has_target"]) for p in (first, second)] == [
+        ("ready", "chosen.mp4", True), ("ready", "previous.mp4", True)]
     batch = publisher.begin(["01", "02"])
-    assert batch["distribution_batch_id"] == "latest"
+    assert [r["distribution_batch_id"] for r in batch["rows"]] == ["first", "second"]
     assert batch["rows"][0]["target"]["filename"] == VIDEO
-    assert batch["rows"][1]["status"] == "blocked"
-    assert "未给这台手机指定" in batch["rows"][1]["detail"]
+    assert batch["rows"][1]["target"]["filename"] == "IMG_0001.MOV"
     monkeypatch.setattr(publishing, "_read_video", lambda _uid, filename: dict(MEDIA, filename=filename))
     try:
         with pytest.raises(ValueError, match="不匹配最近分发"):
@@ -560,9 +564,63 @@ def test_precheck_pins_most_recent_distribution_to_exact_phone_file(session, mon
     finally:
         publisher.end(batch["id"])
 
-    _distribution_receipt(publisher, "changed", 3, ("02", "old"))
-    with pytest.raises(ValueError, match="分发清单已更新"):
-        publisher.confirm(batch["id"])
+    if legacy:
+        saved = publisher._load(batch["id"])
+        saved["distribution_batch_id"] = "first"
+        for row in saved["rows"]:
+            del row["distribution_batch_id"]
+        publisher._save(saved)
+    _distribution_receipt(publisher, "second-again", 3, ("02", "old"))
+    try:
+        assert publisher.confirm(batch["id"])["slots"] == ["01"]
+    finally:
+        publisher.end(batch["id"])
+
+
+def test_confirm_rejects_new_distribution_on_ready_slot(session):
+    publisher, _ = session
+    _assigned_plan(publisher)
+    batch_id = _prepare(publisher)
+    _distribution_receipt(publisher, "replacement", 2, (SLOT, "assigned"))
+    with pytest.raises(ValueError, match="01 号手机分发清单已更新"):
+        publisher.confirm(batch_id)
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_begin_rechecks_pending_usb_without_upload(session, monkeypatch, found):
+    publisher, _ = session
+    _assigned_plan(publisher, size=MEDIA["size"], attempts=0, sent=0, slot=SLOT, path="chosen.mp4")
+    jobs = publisher.distribution.jobs()
+    jobs["assigned"].update(phase="verify", queue_entry_id="entry")
+    del jobs["assigned"]["remote"]
+    save_json(publisher.distribution.queue, jobs)
+    checks = []
+
+    def find(uid, size, digest):
+        checks.append((uid, size, digest))
+        return f"/DCIM/{VIDEO}" if found else None
+
+    monkeypatch.setattr(phone_distribution, "find_on_phone", find)
+    monkeypatch.setattr(phone_distribution, "request", lambda *a, **kw: pytest.fail("unexpected phone request"))
+    first, second = publisher.state()["phones"]
+    assert (first["target_status"], first["verify_job_id"], first["has_target"]) == ("verify", "assigned", False)
+    assert second["target_status"] == "none" and not checks
+    batch = publisher.begin([SLOT])
+    try:
+        assert checks == [("stable-01", MEDIA["size"], MEDIA["media_sha256"])]
+        job = publisher.distribution.jobs()["assigned"]
+        receipt = publisher.distribution.batches()[0]
+        assert receipt["action"] == "复核手机" and receipt["rows"][0]["submitted"] is False
+        assert receipt["rows"][0]["queue_entry_id"] == "entry"
+        if found:
+            assert (job["phase"], job["remote"]) == ("done", f"/DCIM/{VIDEO}")
+            assert batch["rows"][0]["status"] == "running" and batch["rows"][0]["target"]["filename"] == VIDEO
+            assert publisher.state()["phones"][0]["target_status"] == "ready"
+        else:
+            assert job["phase"] == "missing" and batch["rows"][0]["status"] == "blocked"
+    finally:
+        if batch["status"] == "running":
+            publisher.end(batch["id"])
 
 
 def test_repeat_of_same_distributed_video_skips_second_phone_after_first_ready(session):

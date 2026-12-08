@@ -310,6 +310,10 @@ const assert = require("node:assert/strict");
                 return [{batch_id:"batch1"}];
               }
               if (name === "phone_distribution_resume") {
+                if (args[0] === "pending-slot-02" && args[1] === false) {
+                  window.__slot02Verified = true;
+                  return {phase:"done", batch_id:"slot-02-verified"};
+                }
                 if (args[0] !== "published-missing" || args[1] !== false) throw new Error("已发布任务仅可复核");
                 window.__phoneBatches.push({
                   id:"verify-existing", created:1700000001, action:"复核手机",
@@ -319,7 +323,13 @@ const assert = require("node:assert/strict");
               }
               if (name === "douyin_publish_state") {
                 return {
-                  phones: [{slot:"01",suffix:"000001",online:true,has_target:true}, {slot:"02",suffix:"000002",online:true,has_target:false}],
+                  phones: [
+                    {slot:"01",suffix:"000001",online:true,has_target:true,distribution_batch_id:"first",
+                      target_status:"ready",target_file:"第一条.mp4",target_note:"待发"},
+                    {slot:"02",suffix:"000002",online:true,has_target:!!window.__slot02Verified,distribution_batch_id:"second",
+                      target_file:"第二条.mp4",...(window.__slot02Verified ? {target_status:"ready",target_note:"待发"} :
+                        {target_status:"verify",target_note:"待复核 USB",verify_job_id:"pending-slot-02"})},
+                  ],
                   batch: window.__douyinBatch || null,
                   error: "",
                 };
@@ -935,6 +945,20 @@ const assert = require("node:assert/strict");
   const publishSkill = page.getByRole("button", {name:"抖音发布",exact:true});
   assert.equal(await page.getByLabel("选择 01 号发布").isChecked(), true);
   assert.equal(await page.getByLabel("选择 02 号发布").isChecked(), false);
+  const phoneRows = page.getByRole("list", {name:"已绑定的手机"}).getByRole("listitem");
+  const firstPhone = phoneRows.filter({has:page.getByLabel("选择 01 号发布")});
+  const secondPhone = phoneRows.filter({has:page.getByLabel("选择 02 号发布")});
+  await firstPhone.getByText("待发：第一条.mp4", {exact:true}).waitFor();
+  assert.equal(await firstPhone.getByRole("button", {name:"复核手机"}).count(), 0);
+  await secondPhone.getByText("待复核 USB：第二条.mp4", {exact:true}).waitFor();
+  await page.getByLabel("选择 01 号发布").uncheck();
+  await secondPhone.getByRole("button", {name:"复核手机",exact:true}).click();
+  await secondPhone.getByText("待发：第二条.mp4", {exact:true}).waitFor();
+  assert.equal(await secondPhone.getByRole("button", {name:"复核手机"}).count(), 0);
+  assert.equal(await page.getByLabel("选择 01 号发布").isChecked(), false);
+  assert.deepEqual(await page.evaluate(() => window.__calls.filter(v=>v[0]==="phone_distribution_resume" && v[1]==="pending-slot-02")),
+    [["phone_distribution_resume","pending-slot-02",false]]);
+  await page.getByLabel("选择 01 号发布").check();
   await page.getByLabel("选择 02 号发布").check();
   await page.getByLabel("选择 02 号发布").uncheck();
   await page.getByRole("button", {name:"测投屏截图"}).click();

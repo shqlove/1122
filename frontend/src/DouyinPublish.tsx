@@ -7,7 +7,10 @@ import { api } from "./lib/api";
 import { PublishQueue } from "./PublishQueue";
 
 type Mode = "prepare" | "publish";
-type Phone = { slot: string; suffix: string; online: boolean; has_target: boolean };
+type Phone = {
+  slot: string; suffix: string; online: boolean; has_target: boolean; distribution_batch_id: string | null;
+  target_file: string; target_status: string; target_note: string; verify_job_id?: string;
+};
 type Probe = {slot:string; online:boolean; ok:boolean; width:number; height:number; preview_url?:string; message:string};
 type Result = {
   step?:string; step_label?:string; generated?:boolean; has_cover_preview?:boolean; has_prepared_preview?:boolean; cover_from_picker?:boolean;
@@ -107,7 +110,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   const [queueBusy, setQueueBusy] = useState(false);
   const [probeBusy, setProbeBusy] = useState(false);
   const [probes, setProbes] = useState<Probe[]>([]);
-  const [selection, setSelection] = useState<{key:string; slots:string[]} | null>(null);
+  const [selection, setSelection] = useState<Record<string, {key:string; checked:boolean}>>({});
   const [muted, setMuted] = useState(() => {try {return localStorage.getItem("douyin-preflight-muted") === "1";} catch {return false;}});
   const audio = useRef<AudioContext | null>(null);
   const previous = useRef<{id:string; status:string} | null>(null);
@@ -179,8 +182,9 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   }, [starting, publishRunning, phoneBusy, refresh]);
 
   const phones = state?.phones ?? [];
-  const selectionKey = JSON.stringify([state?.distribution_batch_id, phones.map(p=>[p.slot,p.online,p.has_target])]);
-  const selected = selection?.key === selectionKey ? selection.slots : phones.filter(p=>p.online && p.has_target).map(p=>p.slot);
+  const selectionKey = (p:Phone) => JSON.stringify([p.distribution_batch_id, p.target_status, p.online]);
+  const selected = phones.filter(p=>p.online && (selection[p.slot]?.key === selectionKey(p)
+    ? selection[p.slot].checked : p.has_target)).map(p=>p.slot);
   const onlineCount = phones.filter(phone => phone.online).length;
   const ready = batch?.rows.filter(row => row.status === "ready") ?? [];
   const readyCount = ready.length;
@@ -200,7 +204,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
     previous.current = batch ? {id:batch.id,status:batch.status} : null;
   }, [batch, canConfirm, muted]);
   const reportOpen = !!batch && (publishRunning || openReportId === batch.id);
-  async function run(action: () => Promise<Batch>) {
+  async function run(action: () => Promise<Batch | void>) {
     if (!connected || busy || startingRef.current) return;
     startingRef.current = true;
     onOwnBusy?.(true);
@@ -208,8 +212,10 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
     setActionError("");
     try {
       const started = await action();
-      if (started.mode === "prepare" && started.status === "running") previous.current = {id:started.id,status:"running"};
-      setOpenReportId(started.id);
+      if (started) {
+        if (started.mode === "prepare" && started.status === "running") previous.current = {id:started.id,status:"running"};
+        setOpenReportId(started.id);
+      }
     } catch (e) {
       setActionError(String(e));
     } finally {
@@ -221,7 +227,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
 
   const error = actionError || refreshError || state?.error;
   return <div className="grid min-w-0 grid-cols-1 gap-3">
-    <PublishQueue connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={async()=>{setSelection(null); await refresh();}}/>
+    <PublishQueue connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={refresh}/>
     <Card>
       <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
         <Button size="sm" disabled={!connected || busy || !selected.length} onClick={() => {if (!muted) enableAudio(); void run(() => api("douyin_publish_start", selected));}}>
@@ -231,10 +237,21 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
           {state && <Badge variant="secondary">{onlineCount} 台在线 / {phones.length} 台已绑定</Badge>}
           {!state && !error && connected && <span role="status" className="muted text-xs">正在读取已绑定的手机…</span>}
           {!!phones.length && <ul className="flex flex-wrap gap-1" aria-label="已绑定的手机">
-            {phones.map(phone => <li key={phone.slot} title={`iPhone 尾号 ${phone.suffix}`}>
+            {phones.map(phone => <li key={phone.slot} className="flex max-w-full flex-wrap items-center gap-x-2" title={`iPhone 尾号 ${phone.suffix}`}>
               <label><input type="checkbox" aria-label={"选择 "+phone.slot+" 号发布"} checked={selected.includes(phone.slot)}
-                disabled={!phone.online || busy} onChange={e => setSelection({key:selectionKey,slots:e.target.checked ? [...selected,phone.slot] : selected.filter(s=>s!==phone.slot)})}/>
+                disabled={!phone.online || busy} onChange={e => {
+                  const checked = e.target.checked;
+                  setSelection(prev=>({...prev,[phone.slot]:{key:selectionKey(phone),checked}}));
+                }}/>
                 {phone.slot} 号 · {phone.online ? "在线" : "离线"}</label>
+              <span className="muted min-w-0 break-all text-xs" title={phone.target_file}>
+                {phone.target_note}{phone.target_file && `：${phone.target_file}`}
+              </span>
+              {phone.target_status === "verify" && phone.verify_job_id && <Button size="sm" variant="outline"
+                disabled={!connected || !phone.online || busy} onClick={() => void run(async () => {
+                  const job = await api("phone_distribution_resume", phone.verify_job_id, false);
+                  if (job.phase !== "done") setActionError(phone.slot + " 号：" + job.detail);
+                })}>复核手机</Button>}
             </li>)}
           </ul>}
         </div>

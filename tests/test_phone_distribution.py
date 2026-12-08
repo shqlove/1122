@@ -67,9 +67,9 @@ def test_slow_usb_write_verified_in_first_polling_window(setup, monkeypatch):
     monkeypatch.setattr(phones.time, "sleep", waits.append)
     monkeypatch.setattr(phones, "request", lambda action, **kwargs: requests.append(action))
     monkeypatch.setattr(phones, "find_on_phone",
-                        lambda *_: "/DCIM/slow.mov" if sum(waits) >= 25 else None)
+                        lambda *_: "/DCIM/slow.mov" if sum(waits) >= 61 else None)
     job, = queue.start({"01": "a"}, lib)
-    assert waits == [1, 2, 4, 6, 8, 8]
+    assert sum(waits[:-1]) < 61 <= sum(waits) == 75
     assert (job["phase"], job["remote"], job["attempts"]) == ("done", "/DCIM/slow.mov", 1)
     assert requests == ["uploadFile"]
 

@@ -318,12 +318,17 @@ class DouyinPublish:
     def state(self):
         slots, online, error = self._device_state()
         phones = self._phones(slots, online)
-        receipt = self._latest_distribution()
+        receipts = self._latest_distributions()
         targets = [{"slot": p["slot"], "uid": slots[p["slot"]], "status": "running"} for p in phones]
-        self._set_distribution_targets(targets, receipt)
+        self._set_distribution_targets(targets, receipts)
+        notes = {"ready": "待发", "verify": "待复核 USB", "already_published": "已发布过", "none": "无待发成片"}
         for phone, target in zip(phones, targets):
-            phone["has_target"] = bool(target.get("target") and target["status"] == "running")
-        return {"phones": phones, "distribution_batch_id": receipt["id"] if receipt else None, "batch": self._visible_batch(),
+            status = target["target_status"]
+            phone.update(has_target=status == "ready", target_status=status, target_file=target.get("target_file", ""),
+                         target_note=notes.get(status, target.get("detail", "")), distribution_batch_id=target["distribution_batch_id"])
+            if status == "verify":
+                phone["verify_job_id"] = target["verify_job_id"]
+        return {"phones": phones, "distribution_batch_id": next(iter(receipts.values()), {}).get("id"), "batch": self._visible_batch(),
                 "busy": analysis_running(self.root), "error": error}
 
     def probe_screens(self):
@@ -442,10 +447,8 @@ class DouyinPublish:
                 for row in rows:
                     if row["uid"] not in online:
                         row.update(status="blocked", detail=unavailable, updated=time.time())
-                receipt = self._latest_distribution()
-                self._set_distribution_targets(rows, receipt)
+                self._set_distribution_targets(rows, self._latest_distributions(), verify_pending=True)
                 batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
-                         "distribution_batch_id": receipt["id"] if receipt else None,
                          "slots": [row["slot"] for row in rows], "rows": rows}
                 self._save(batch)
                 for row in rows:
@@ -468,27 +471,47 @@ class DouyinPublish:
                 self._release()
                 raise
 
-    def _latest_distribution(self):
-        return next((batch for batch in self.distribution.batches() if batch["action"] == "分发"), None)
+    def _latest_distributions(self):
+        receipts = {}
+        for batch in self.distribution.batches():  # Newest first; verification receipts are not assignments.
+            if batch["action"] == "分发":
+                for item in batch["rows"]:
+                    receipts.setdefault(item["slot"], batch)
+        return receipts
 
-    def _set_distribution_targets(self, rows, receipt):
-        if receipt is None:
-            return
-        jobs = self.distribution.jobs()
-        history = self.distribution._history()
+    def _set_distribution_targets(self, rows, receipts, *, verify_pending=False):
+        jobs = self.distribution.jobs() if receipts else {}
+        history = self.distribution._history() if receipts else None
         for row in rows:
+            receipt = receipts.get(row["slot"])
+            row["distribution_batch_id"] = receipt["id"] if receipt else None
+            row["target_status"] = "none"
             if row["status"] != "running":
+                continue
+            if not receipt:
+                if receipts:
+                    row.update(status="blocked", detail="分发记录未给这台手机指定成片", updated=time.time())
                 continue
             assignments = [item for item in receipt["rows"] if item["slot"] == row["slot"]]
             if len(assignments) != 1:
-                detail = ("最近一次分发未给这台手机指定成片" if not assignments else
-                          "最近一次分发为这台手机选了多条成片，请单独分发要发布的那条")
-                row.update(status="blocked", detail=detail, updated=time.time())
+                row.update(status="blocked", target_status="multi", detail="本机分发了多条成片，请单独分发要发布的那条", updated=time.time())
                 continue
             job_id = assignments[0]["job_id"]
             job = jobs.get(job_id)
-            if not job or job["uid"] != row["uid"] or job["phase"] != "done" or not job.get("remote"):
-                row.update(status="blocked", detail="最近分发的成片尚未在这台手机核验成功", updated=time.time())
+            row["target_file"] = assignments[0].get("file", "")
+            row["target_status"] = "blocked"
+            if not job or job["uid"] != row["uid"] or job.get("slot", row["slot"]) != row["slot"]:
+                row.update(status="blocked", detail="分发记录与本机绑定不符，请重新分发", updated=time.time())
+                continue
+            row["target_file"] = job["file"]
+            if job["phase"] in {"verify", "missing"}:
+                if verify_pending:
+                    # begin() owns the distribution writer; reuse its verification receipt and queue accounting.
+                    self.distribution._resume_locked(jobs, job_id, False, history=history)
+                if job["phase"] != "done":
+                    row.update(target_status="verify", verify_job_id=job_id)
+            if job["phase"] != "done" or not job.get("remote"):
+                row.update(status="blocked", detail=job.get("detail") or "最近分发的成片尚未在这台手机核验成功", updated=time.time())
                 continue
             source, filename, digest = job["file"], Path(job["remote"]).name, job["sha256"]
             if job.get("publish_plan"):
@@ -504,7 +527,9 @@ class DouyinPublish:
             if previous:
                 row.update(status="already_published" if previous["status"] == "published" else "blocked",
                            detail=publication_message(previous), updated=time.time())
+                row["target_status"] = row["status"]
             else:
+                row["target_status"] = "ready"
                 row["detail"] = "正在核对最近分发的成片与手机相册"
 
     def skip_duplicate_target(self, batch_id, slot):
@@ -536,9 +561,7 @@ class DouyinPublish:
                 retry = batch and batch.get("confirmable") and batch["mode"] == "publish"
                 if not batch or batch["id"] != batch_id or (batch["mode"] != "prepare" and not retry) or batch["status"] != "finished":
                     raise ValueError("请确认最新一批已完成的预检查结果")
-                receipt = self._latest_distribution()
-                if "distribution_batch_id" in batch and batch["distribution_batch_id"] != (receipt["id"] if receipt else None):
-                    raise ValueError("分发清单已更新，请重新检查待发成片")
+                receipts = self._latest_distributions()
                 self._invalidate_after_cleanup(batch)
                 if not any(row["status"] == "ready" for row in batch["rows"]) and any(
                         row["status"] == "stale" for row in batch["rows"]):
@@ -548,6 +571,10 @@ class DouyinPublish:
                 for row in batch["rows"]:
                     if row["status"] != "ready":
                         continue
+                    if "distribution_batch_id" in row or "distribution_batch_id" in batch:
+                        recorded = row.get("distribution_batch_id", batch.get("distribution_batch_id"))
+                        if recorded != receipts.get(row["slot"], {}).get("id"):
+                            raise ValueError(f'{row["slot"]} 号手机分发清单已更新，请重新检查待发成片')
                     validate_plan(row.get("publish_plan", {}))
                     duplicate = self._duplicate(history, row, ready)
                     if duplicate:
