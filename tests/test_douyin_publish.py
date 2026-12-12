@@ -1324,3 +1324,108 @@ def test_auto_cleanup_uncertain_delete_blocks_only_later_rows_on_same_phone(sess
         assert "待核对" in rows[1]["cleanup_detail"]
     finally:
         publisher.end(batch_id)
+
+
+def test_follow_script_only_owns_requested_phone_across_processes(session, tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    publisher, fake = session
+    folder = tmp_path / "workspaces"
+    dist = phone_distribution.PhoneDistribution(folder)
+    save_json(dist.root / "phones.json", publisher.distribution.bindings())
+    api = publishing.DouyinPublish(folder, postprocess_root=tmp_path / "post")
+    root = Path(publishing.__file__).resolve().parent
+    script = root / "skills" / "douyin-live-follow" / "scripts" / "live_follow.py"
+    # Only start the stdin loop. No device command is sent by this child.
+    launch = ("from pathlib import Path; import runpy, sys; import dialogue_tool.settings as settings; "
+              "settings.ROOT = Path.cwd(); sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')")
+    worker = subprocess.Popen([sys.executable, "-X", "utf8", "-u", "-c", launch, str(script),
+                               "--slots", "01", "--count", "2"],
+                              cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(root.parent)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf8")
+    try:
+        assert json.loads(worker.stdout.readline())["slots"] == ["01"]
+        state = api.state()
+        assert not state["busy"]
+        assert [p["operation"] for p in state["phones"]] == ["直播间关注", ""]
+        with pytest.raises(ValueError, match="01 号手机正在执行直播间关注"):
+            api.begin(["02", "01"])
+        assert not dist.occupied("02")
+        with pytest.raises(ValueError, match="直播间关注"):
+            dist.start({"01": "clip"}, {})
+        batch = api.begin(["02"])
+        try:
+            assert batch["slots"] == ["02"] and batch["status"] == "running"
+            assert dist.occupied("02") == "发布预检"
+            with pytest.raises(ValueError, match="发布预检"):
+                dist.start({"02": "clip"}, {})
+        finally:
+            api.end(batch["id"])
+        monkeypatch.setattr(phone_distribution, "devices", lambda: {"stable-02": {"serial": "live-02"}})
+        monkeypatch.setattr(phone_distribution, "find_on_phone", lambda uid, *_: "/DCIM/fake.mov" if uid == "stable-02" else pytest.fail(uid))
+        clip = tmp_path / "fixture.mp4"
+        clip.write_bytes(b"fixture")
+        result, = dist.start({"02": "clip"}, {"clip": dict(kind="post", available=True, path=str(clip))})
+        assert result["phase"] == "done" and result["slot"] == "02"
+        assert not fake.taps
+    finally:
+        worker.communicate("end\n", timeout=10)
+    assert worker.returncode == 0 and not dist.occupied("01")
+
+
+def test_follow_conflicts_at_confirmation_only_on_matching_phone(session):
+    api, fake = session
+    prepared = _prepare(api)
+    with api.distribution.occupy(["01"], "关注"):
+        with pytest.raises(ValueError, match="01 号手机"):
+            api.confirm(prepared)
+    with api.distribution.occupy(["02"], "关注"):
+        api.confirm(prepared)
+        try:
+            assert api.distribution.occupied("01") == "抖音发布"
+        finally:
+            api.end(prepared)
+    assert not fake.taps
+
+
+def test_review_requires_two_fresh_bound_screens_and_explicit_confirmation(session, monkeypatch):
+    from dialogue_tool import publication_review
+    api, fake = session
+    _seed_other_publication(api, "submission_unknown")
+    item, = api.state()["pending_reviews"]
+    ref = (item["batch_id"], item["slot"], item["revision"])
+    monkeypatch.setattr(publication_review, "usb_screenshot", lambda uid: api._capture("live-01"))
+    with api.distribution.occupy(["01"], "关注"):
+        with pytest.raises(ValueError, match="关注"):
+            api.review_capture(*ref)
+    with api.distribution.occupy(["02"], "关注"):
+        profile = api.review_capture(*ref)
+        with pytest.raises(ValueError, match="画面相同"):
+            api.review_capture(*ref, profile["token"])
+        with pytest.raises(ValueError, match="过期"):
+            api.review_confirm(*ref, profile["token"], True)
+        fake.scene = "info"
+        work = api.review_capture(*ref, profile["token"])
+        with pytest.raises(ValueError, match="请先核实"):
+            api.review_confirm(*ref, work["token"], False)
+        assert api.distribution._history().find(MEDIA["media_sha256"])["status"] == "pending"
+        api._review_proofs["01"]["start"] -= 301
+        with pytest.raises(ValueError, match="过期"):
+            api.review_confirm(*ref, work["token"], True)
+        fake.scene = "publish"
+        profile = api.review_capture(*ref)
+        fake.scene = "info"
+        work = api.review_capture(*ref, profile["token"])
+        with pytest.raises(ValueError, match="已变化"):
+            api.review_confirm(ref[0], "01", "bad", work["token"], True)
+        assert api.review_confirm(*ref, work["token"], True)
+        with pytest.raises(ValueError, match="已变化"):
+            api.review_confirm(*ref, work["token"], True)
+    assert not api.state()["pending_reviews"] and not fake.taps
+    row = api._load(ref[0])["rows"][0]
+    assert row["submitted"] == 2 and row["manual_review"]["previous_status"] == "submission_unknown"
+    assert all((api.root / "batches" / f).is_file() for f in row["manual_review"]["evidence"])
+    assert api.distribution._history().find(MEDIA["media_sha256"])["status"] == "published"

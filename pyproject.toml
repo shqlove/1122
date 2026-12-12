@@ -21,7 +21,7 @@ dialogue-tool = "dialogue_tool.cli:main"
 include = ["dialogue_tool*"]
 
 [tool.setuptools.package-data]
-dialogue_tool = ["ui/*.html", "ui/*.css", "ui/*.js", "ui/app/*.html", "ui/app/*.css", "ui/app/*.js", "ui/brand/logo.png", "ui/brand/workbench.ico", "resources/lesson4-character.txt", "resources/h3-first-v1/*.json", "resources/h3-first-v1/*.mp3", "skills/*/SKILL.md"]
+dialogue_tool = ["ui/*.html", "ui/*.css", "ui/*.js", "ui/app/*.html", "ui/app/*.css", "ui/app/*.js", "ui/brand/logo.png", "ui/brand/workbench.ico", "resources/lesson4-character.txt", "resources/h3-first-v1/*.json", "resources/h3-first-v1/*.mp3", "skills/*/SKILL.md", "skills/*/scripts/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

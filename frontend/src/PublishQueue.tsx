@@ -7,7 +7,8 @@ type Entry = {id: string; media_id: string; file: string; publish_plan: PublishP
 type Queue = {slots: Record<string, Entry[]>; notices: string[]};
 const slots = ["01", "02"];
 
-export function PublishQueue({connected, disabled, onBusy, onDispatch}: {
+export function PublishQueue({connected, disabled, onBusy, onDispatch, occupied}: {
+  occupied: string[];
   connected: boolean; disabled: boolean; onBusy: (busy: boolean) => void; onDispatch: () => Promise<void>
 }) {
   const [queue, setQueue] = useState<Queue | null>(null);
@@ -39,13 +40,13 @@ export function PublishQueue({connected, disabled, onBusy, onDispatch}: {
     [ids[index], ids[index+delta]] = [ids[index+delta], ids[index]];
     return run(() => api("publish_queue_reorder", slot, ids));
   }
-  const selected = slots.filter(s => queue?.slots[s]?.length && !excluded.includes(s));
+  const selected = slots.filter(s => queue?.slots[s]?.length && !excluded.includes(s) && !occupied.includes(s));
   return <section className="queue-card" aria-label="待发排期队列">
     <div className="row wrap"><strong>待发排期队列</strong>
       {queue && slots.map(s => <label key={s}><input type="checkbox" aria-label={s+" 号队首参与分发"}
-        checked={selected.includes(s)} disabled={disabled || !queue.slots[s].length}
+        checked={selected.includes(s)} disabled={disabled || !queue.slots[s].length || occupied.includes(s)}
         onChange={e => setExcluded(current => e.target.checked ? current.filter(n => n!==s) : [...current,s])}/>
-        {s} 号待发 {queue.slots[s].length} 条</label>)}
+        {s} 号待发 {queue.slots[s].length} 条{occupied.includes(s) && " · 占用中"}</label>)}
       <Button size="sm" disabled={disabled || !!editing || !selected.length} onClick={() => run(() => api("publish_queue_dispatch_next", selected,
         Object.fromEntries(selected.map(s => [s,queue!.slots[s][0].id]))), true)}>取出下一批并分发到手机</Button>
       <Button size="sm" variant="ghost" disabled={disabled} onClick={refresh}>刷新队列</Button>

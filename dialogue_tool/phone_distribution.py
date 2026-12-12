@@ -2,11 +2,12 @@
 import hashlib
 import json
 import time
+from time import sleep as lock_pause
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-from .project_run import AnalysisBusy, analysis_lock, workflow_lock
+from .project_run import AnalysisBusy, analysis_lock, analysis_running, workflow_lock
 from .projects import file_digest
 from .publish_plan import validate_plan
 from .publication_history import PublicationHistory, publication_message
@@ -34,6 +35,27 @@ def devices(*, timeout=12):
                 raise ValueError("效卫返回了重复的设备标识，请检查连接")
             found[uid] = device
     return found
+
+
+def usb_screenshot(uid):
+    import base64
+    import http.client
+    import io
+    import tidevice
+    from PIL import Image
+
+    with closing(tidevice.Device(uid).create_inner_connection(8100)) as connection:
+        sock = connection.get_socket()
+        sock.settimeout(6)
+        sock.sendall(b"GET /screenshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            if response.status != 200:
+                raise ValueError(f"WebDriverAgent HTTP {response.status}")
+            payload = json.load(response)
+    pixels = base64.b64decode(payload["value"], validate=True)
+    with Image.open(io.BytesIO(pixels)) as image:
+        return image.convert("RGB")
 
 
 def find_on_phone(uid, size, expected):
@@ -77,6 +99,43 @@ class PhoneDistribution:
             raise ValueError("本机的两台效卫手机绑定记录无效")
         return slots
 
+    def occupied(self, slot):
+        if slot not in ("01", "02"):
+            raise ValueError("手机编号无效")
+        folder = self.root / "devices" / slot
+        if not folder.is_dir() or not analysis_running(folder):
+            return ""
+        try:
+            return read_json(folder / "operation.json")["operation"]
+        except (OSError, KeyError, ValueError):
+            return "手机操作"
+
+    @contextmanager
+    def occupy(self, slots, operation):
+        """Lock only requested phones. OS locks release even on worker failure."""
+        selected = sorted(set(slots))
+        if not selected or any(slot not in ("01", "02") for slot in selected):
+            raise ValueError("请选择有效手机")
+        with ExitStack() as stack:
+            for slot in selected:
+                folder = self.root / "devices" / slot
+                folder.mkdir(parents=True, exist_ok=True)
+                # A simultaneous status probe briefly opens the same OS lock.
+                for attempt in range(3):
+                    try:
+                        stack.enter_context(analysis_lock(folder))
+                        break
+                    except AnalysisBusy as exc:
+                        if attempt == 2:
+                            operation_name = self.occupied(slot) or "其他任务"
+                            raise ValueError(f"{slot} 号手机正在执行{operation_name}，请稍后重试") from exc
+                        lock_pause(.01)
+                save_json(folder / "operation.json", {"operation": operation})
+            # Older clients hold the distribution writer for their whole session.
+            with self.writer():
+                pass
+            yield
+
     def jobs(self):
         return read_json(self.queue) if self.queue.exists() else {}
 
@@ -100,25 +159,39 @@ class PhoneDistribution:
             online = {}
             error = f"无法读取效卫设备，请检查苹果投屏客户端和 API。{exc}"
         history = self._history()
-        return {"phones": [{"slot": slot, "suffix": uid[-6:], "online": uid in online}
-                           for slot, uid in sorted(slots.items())],
+        return {"phones": [{"slot": slot, "suffix": uid[-6:], "online": uid in online,
+                            "operation": self.occupied(slot)} for slot, uid in sorted(slots.items())],
                 "error": error, "jobs": [dict(job, publication=self._published(history, job))
                                          for job in reversed(self.jobs().values())],
                 "batches": self.batches()}
 
     @contextmanager
     def writer(self):
-        try:
-            with analysis_lock(self.root):
-                yield
-        except AnalysisBusy as exc:
-            raise ValueError("另一项手机分发正在执行，请稍后刷新记录") from exc
+        # Only serialize short merges of the shared jobs file, never USB I/O.
+        with ExitStack() as stack:
+            for attempt in range(16):
+                try:
+                    stack.enter_context(analysis_lock(self.root))
+                    break
+                except AnalysisBusy as exc:
+                    if attempt == 15:
+                        raise ValueError("手机记录正被占用，旧版任务结束后请刷新") from exc
+                    lock_pause(.02)
+            yield
+
+    def _commit_jobs(self, jobs, keys):
+        with self.writer():
+            latest = self.jobs()
+            latest.update({key: jobs[key] for key in keys})
+            save_json(self.queue, latest)
 
     def start(self, assignments, library, publish_plans=None, *, queue_heads=None):
         slots = self.bindings()
         if not isinstance(assignments, dict) or not assignments or not assignments.keys() <= slots.keys():
             raise ValueError("请选择 01 或 02 号手机以及对应成片")
-        with self.writer():
+        with self.occupy(assignments, "视频分发"):
+            if slots != self.bindings():
+                raise ValueError("手机绑定已变化，请刷新")
             jobs = self.jobs()
             history = self._history()
             rows = []
@@ -176,7 +249,7 @@ class PhoneDistribution:
                     jobs[key]["publish_plan"] = rows[-1]["publish_plan"] = plans[media_id]
                 if recorded_output == digest:
                     jobs[key].update({k: item.get(k) for k in ("model", "provider", "scene_sheet_id", "qc_scene_sheet_id")})
-            save_json(self.queue, jobs)
+            self._commit_jobs(jobs, [r["job_id"] for r in rows])
             batch_id = self._run_batch(jobs, rows, "分发", history=history)
             return [dict(jobs[row["job_id"]], batch_id=batch_id) for row in rows]
 
@@ -285,9 +358,12 @@ class PhoneDistribution:
             return {"slots": queues, "notices": notices, "jobs": jobs}
 
     def resume(self, key, resend=False):
-        with self.writer():
+        original = self.jobs().get(key)
+        if not original:
+            raise ValueError("分发记录不存在")
+        with self.occupy([original["slot"]], "分发复核"):
             jobs = self.jobs()
-            if key not in jobs:
+            if key not in jobs or jobs[key]["slot"] != original["slot"]:
                 raise ValueError("分发记录不存在")
             return self._resume_locked(jobs, key, resend, history=self._history())
 
@@ -334,7 +410,7 @@ class PhoneDistribution:
 
         def mark(phase, detail):
             job.update(phase=phase, detail=detail, updated=time.time())
-            save_json(self.queue, jobs)
+            self._commit_jobs(jobs, [key])
 
         def verified(path):
             job["remote"] = path
@@ -352,7 +428,7 @@ class PhoneDistribution:
             if match:
                 verified(match)
                 return
-            publication = self._published(history, job)
+            publication = self._published(self._history(), job)
             if publication:
                 mark(job["phase"], "手机暂未找到匹配文件。" + publication_message(publication))
                 return

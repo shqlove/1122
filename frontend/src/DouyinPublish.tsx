@@ -5,11 +5,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "./lib/api";
 import { PublishQueue } from "./PublishQueue";
+import { ReviewCard, type PendingReview } from "./PublicationReview";
 
 type Mode = "prepare" | "publish";
 type Phone = {
   slot: string; suffix: string; online: boolean; has_target: boolean; distribution_batch_id: string | null;
-  target_file: string; target_status: string; target_note: string; verify_job_id?: string;
+  operation?: string; target_file: string; target_status: string; target_note: string; verify_job_id?: string;
 };
 type Probe = {slot:string; online:boolean; ok:boolean; width:number; height:number; preview_url?:string; message:string};
 type Result = {
@@ -21,7 +22,7 @@ type Batch = {
   id: string; mode: Mode; status: "running" | "finished" | "interrupted"; created: number; rows: Result[];
   confirmable?: boolean;
 };
-type PublishState = { phones: Phone[]; batch: Batch | null; distribution_batch_id?:string; error: string; busy?: boolean };
+type PublishState = { phones: Phone[]; pending_reviews?: PendingReview[]; batch: Batch | null; distribution_batch_id?:string; error: string; busy?: boolean };
 const modeLabels = {public: "公开发布", draft: "存草稿", scheduled: "定时发布"};
 
 const labels: Record<string, string> = {
@@ -150,6 +151,8 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   const batch = state?.batch;
   const publishRunning = batch?.status === "running";
   const phoneBusy = !!state?.busy;
+  const occupied = (state?.phones ?? []).filter(p=>p.operation).map(p=>p.slot);
+  const hasOccupied = occupied.length > 0;
   const ownBusy = starting || queueBusy || probeBusy || publishRunning;
   useEffect(() => { onOwnBusy?.(ownBusy); }, [onOwnBusy, ownBusy]);
 
@@ -165,7 +168,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
   }, [connected, peerBusy, awaitingCleanupState, refresh]);
 
   useEffect(() => {
-    if (!(starting || publishRunning || phoneBusy)) return;
+    if (!(starting || publishRunning || phoneBusy || hasOccupied)) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     function schedule() {
@@ -179,11 +182,11 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
       active = false;
       clearTimeout(timer);
     };
-  }, [starting, publishRunning, phoneBusy, refresh]);
+  }, [starting, publishRunning, phoneBusy, hasOccupied, refresh]);
 
   const phones = state?.phones ?? [];
   const selectionKey = (p:Phone) => JSON.stringify([p.distribution_batch_id, p.target_status, p.online]);
-  const selected = phones.filter(p=>p.online && (selection[p.slot]?.key === selectionKey(p)
+  const selected = phones.filter(p=>p.online && !p.operation && (selection[p.slot]?.key === selectionKey(p)
     ? selection[p.slot].checked : p.has_target)).map(p=>p.slot);
   const onlineCount = phones.filter(phone => phone.online).length;
   const ready = batch?.rows.filter(row => row.status === "ready") ?? [];
@@ -227,7 +230,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
 
   const error = actionError || refreshError || state?.error;
   return <div className="grid min-w-0 grid-cols-1 gap-3">
-    <PublishQueue connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={refresh}/>
+    <PublishQueue occupied={occupied} connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={refresh}/>
     <Card>
       <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
         <Button size="sm" disabled={!connected || busy || !selected.length} onClick={() => {if (!muted) enableAudio(); void run(() => api("douyin_publish_start", selected));}}>
@@ -239,16 +242,16 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
           {!!phones.length && <ul className="flex flex-wrap gap-1" aria-label="已绑定的手机">
             {phones.map(phone => <li key={phone.slot} className="flex max-w-full flex-wrap items-center gap-x-2" title={`iPhone 尾号 ${phone.suffix}`}>
               <label><input type="checkbox" aria-label={"选择 "+phone.slot+" 号发布"} checked={selected.includes(phone.slot)}
-                disabled={!phone.online || busy} onChange={e => {
+                disabled={!phone.online || busy || !!phone.operation} onChange={e => {
                   const checked = e.target.checked;
                   setSelection(prev=>({...prev,[phone.slot]:{key:selectionKey(phone),checked}}));
                 }}/>
-                {phone.slot} 号 · {phone.online ? "在线" : "离线"}</label>
+                {phone.slot} 号 · {phone.online ? "在线" : "离线"}{phone.operation && " · " + phone.operation + "中"}</label>
               <span className="muted min-w-0 break-all text-xs" title={phone.target_file}>
                 {phone.target_note}{phone.target_file && `：${phone.target_file}`}
               </span>
               {phone.target_status === "verify" && phone.verify_job_id && <Button size="sm" variant="outline"
-                disabled={!connected || !phone.online || busy} onClick={() => void run(async () => {
+                disabled={!connected || !phone.online || busy || !!phone.operation} onClick={() => void run(async () => {
                   const job = await api("phone_distribution_resume", phone.verify_job_id, false);
                   if (job.phase !== "done") setActionError(phone.slot + " 号：" + job.detail);
                 })}>复核手机</Button>}
@@ -271,6 +274,9 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
         {error && <p className="notice error basis-full" role="alert">{error}</p>}
       </CardContent>
     </Card>
+    {state?.pending_reviews?.map(row => <ReviewCard key={row.batch_id+row.slot+row.revision}
+      row={row} disabled={!connected || busy || !phones.some(p=>p.slot===row.slot && p.online && !p.operation)}
+      refresh={refresh}/>)}
     {children}
     {(batch || starting) && <Card className="min-w-0">
       <CardContent className="px-3 py-2">
@@ -294,7 +300,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
                 {batch?.rows.map(row => <PublishRow key={row.slot} row={row} batch={batch} />)}
               </ul>
               {batch && canConfirm && <div className="flex flex-wrap items-center gap-2 border-t pt-2">
-                <Button size="sm" disabled={busy || !!refreshError}
+                <Button size="sm" disabled={busy || !!refreshError || ready.some(row=>occupied.includes(row.slot))}
                   onClick={() => void run(() => api("douyin_publish_confirm", batch.id))}>
                   确认{confirmAction} {readyCount} 台
                 </Button>

@@ -335,15 +335,19 @@ const assert = require("node:assert/strict");
                 });
                 return {batch_id:"verify-existing"};
               }
+              if (name === "douyin_review_capture")
+                return {token:args[3] ? "work" : "profile",url:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="};
+              if (name === "douyin_review_confirm") {window.__checkOld = false; return true;}
               if (name === "douyin_publish_state") {
                 return {
                   phones: [
-                    {slot:"01",suffix:"000001",online:true,has_target:true,distribution_batch_id:"first",
+                    {slot:"01",suffix:"000001",online:true,operation:window.__follow,has_target:true,distribution_batch_id:"first",
                       target_status:"ready",target_file:"第一条.mp4",target_note:"待发"},
                     {slot:"02",suffix:"000002",online:true,has_target:!!window.__slot02Verified,distribution_batch_id:"second",
                       target_file:"第二条.mp4",...(window.__slot02Verified ? {target_status:"ready",target_note:"待发"} :
                         {target_status:"verify",target_note:"待复核 USB",verify_job_id:"pending-slot-02"})},
                   ],
+                  pending_reviews:window.__checkOld ? [{slot:"02",batch_id:"old",revision:"rev",account:"账号",title:"旧作品",submitted:1700000000}] : [],
                   batch: window.__douyinBatch || null,
                   error: "",
                 };
@@ -975,6 +979,27 @@ const assert = require("node:assert/strict");
   assert.equal(await page.getByLabel("选择 01 号发布").isChecked(), false);
   assert.deepEqual(await page.evaluate(() => window.__calls.filter(v=>v[0]==="phone_distribution_resume" && v[1]==="pending-slot-02")),
     [["phone_distribution_resume","pending-slot-02",false]]);
+  await page.evaluate(()=>{window.__follow="直播间关注"; window.__checkOld=true;});
+  await page.getByLabel("刷新设备",{exact:true}).click();
+  await page.getByText(/直播间关注中/).first().waitFor();
+  assert.ok(await page.getByLabel("选择 01 号发布").isDisabled());
+  assert.ok(await page.getByLabel("01 号队首参与分发").isDisabled());
+  assert.ok(await page.getByLabel("选择 02 号发布").isEnabled());
+  assert.ok(await publishSkill.isEnabled());
+  await page.getByRole("button",{name:"重新核验发布结果"}).click();
+  await page.getByRole("button",{name:"截取账号主页"}).click();
+  await page.getByRole("button",{name:"截取作品详情"}).click();
+  const markPublished=page.getByRole("button",{name:"登记为已发布"});
+  await markPublished.waitFor();
+  assert.ok(await markPublished.isDisabled());
+  await page.getByLabel(/已核实原账号/).check();
+  await markPublished.click();
+  await markPublished.waitFor({state:'hidden'});
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(v=>v[0].startsWith("douyin_review_"))),
+    [["douyin_review_capture","old","02","rev",null],["douyin_review_capture","old","02","rev","profile"],
+     ["douyin_review_confirm","old","02","rev","work",true]]);
+  await page.evaluate(()=>{delete window.__follow;});
+  await page.getByLabel("刷新设备",{exact:true}).click();
   await page.getByLabel("选择 01 号发布").check();
   await page.getByLabel("选择 02 号发布").check();
   await page.getByLabel("选择 02 号发布").uncheck();

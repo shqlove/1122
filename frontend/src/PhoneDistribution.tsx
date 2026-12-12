@@ -5,7 +5,7 @@ import { PublishPlanEditor, type PublishPlan } from "./PublishPlanEditor";
 import { committed, PublicationDestination, type Publication } from "./Publication";
 
 export type DistributionMedia = { id: string; path?: string; project_name?: string; available?: boolean; trashed?: boolean; publication?: Publication };
-type Phone = { slot: string; suffix: string; online: boolean };
+type Phone = { slot: string; suffix: string; online: boolean; operation?: string };
 type Job = { id: string; slot: string; file: string; phase: string; detail: string; remote?: string; publication?: Publication };
 type Row = { job_id: string; file: string; source: string; project?: string; slot: string; suffix: string;
   result: string; detail?: string; remote?: string; submitted?: boolean };
@@ -64,7 +64,8 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
 
   const phones = state?.phones || [];
   const batches = state?.batches || [];
-  const selected = (id: string) => choices[id] || [];
+  const occupied = (slot: string) => phones.find(p => p.slot === slot)?.operation;
+  const selected = (id: string) => (choices[id] || []).filter(slot => !occupied(slot));
   const distributable = items.filter(item =>
     !committed(item.publication) && item.available && !item.trashed && /\.mp4$/i.test(item.path || "")
   );
@@ -113,7 +114,7 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
       <div className="overflow-x-auto"><table className="w-full text-left">
         <thead><tr><th className="p-2">已选成片（{items.length} 条）</th>
           {phones.map(phone => <th className="p-2 whitespace-nowrap" key={phone.slot}>{phone.slot} 号 iPhone
-            <small className="block muted">尾号 {phone.suffix} · {phone.online ? "在线" : "离线"}</small></th>)}</tr></thead>
+            <small className="block muted">尾号 {phone.suffix} · {phone.online ? "在线" : "离线"}{phone.operation && " · " + phone.operation + "中"}</small></th>)}</tr></thead>
         <tbody>{items.map(item => <tr key={item.id} className="border-t">
           <td className="p-2"><strong className="break-all" title={item.path}>{filename(item.path) || item.id}</strong>
             <small className="block muted">{item.project_name}</small>
@@ -127,7 +128,7 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
           </td>
           {phones.map(phone => <td className="p-2" key={phone.slot}><label className="check-label">
             <input type="checkbox" aria-label={filename(item.path) + " 发给 " + phone.slot + " 号"}
-              disabled={busy || !distributableIds.has(item.id)}
+              disabled={busy || !!phone.operation || !distributableIds.has(item.id)}
               checked={distributableIds.has(item.id) && selected(item.id).includes(phone.slot)} onChange={e => {
                 const checked = e.target.checked;
                 setChoices(current => {
@@ -172,18 +173,18 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
       {pendingJobs.map(job => {
         const published = committed(job.publication);
         return <div className="py-2" key={job.id}>
-          <span className="break-all">{job.file} → {job.slot} 号 · {job.detail}</span>
+          <span className="break-all">{job.file} → {job.slot} 号 · {job.detail} {occupied(job.slot) && " · " + occupied(job.slot) + "中"}</span>
           {published && <>
             <PublicationDestination publication={job.publication} />
             <small className="muted">{job.publication.status === "scheduled" ? "已定时" : "已发布"}成片不可再分发</small>
           </>}
           <div className="row">
             {(!published || job.phase === "verify" || job.phase === "missing") &&
-              <Button variant="outline" disabled={busy} onClick={() => run(() => api("phone_distribution_resume", job.id, false))}>
+              <Button variant="outline" disabled={busy || !!occupied(job.slot)} onClick={() => run(() => api("phone_distribution_resume", job.id, false))}>
                 {job.phase === "queued" ? "继续分发" : "复核手机"}
               </Button>}
             {job.phase === "missing" && !published &&
-              <Button disabled={busy} onClick={() => run(() => api("phone_distribution_resume", job.id, true))}>复核后补传</Button>}
+              <Button disabled={busy || !!occupied(job.slot)} onClick={() => run(() => api("phone_distribution_resume", job.id, true))}>复核后补传</Button>}
           </div>
         </div>;
       })}

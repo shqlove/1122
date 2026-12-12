@@ -491,6 +491,12 @@ class DesktopAPI(WorkbenchMixin):
                 self._media_server = MediaServer()
             return self._media_server.register(path)
 
+    def douyin_review_capture(self, batch_id, slot, revision, previous=None):
+        return self._douyin.review_capture(batch_id, slot, revision, previous)
+
+    def douyin_review_confirm(self, batch_id, slot, revision, token, confirmed):
+        return self._douyin.review_confirm(batch_id, slot, revision, token, confirmed)
+
     def douyin_publish_confirm(self, batch_id, delete_after=False):
         return self._start_douyin(self._douyin.confirm, batch_id, delete_after)
 

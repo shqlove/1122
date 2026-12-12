@@ -268,3 +268,24 @@ def test_queue_receipt_recovers_after_interruption_without_sending_next(setup, m
     with pytest.raises(ValueError, match="内容已变化"):
         reopened.queue_dispatch(["01"], library)
     assert len(reopened.batches()) == 1
+
+
+def test_parallel_delivery_merges_jobs_and_rejects_busy_resume(setup, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    dist, library, _ = setup
+    barrier = Barrier(2)
+    def find(uid, *_):
+        barrier.wait(timeout=5)
+        return f"/DCIM/{uid}.mov"
+    monkeypatch.setattr(phones, "find_on_phone", find)
+    with ThreadPoolExecutor(2) as pool:
+        sends = [pool.submit(dist.start, {slot: media}, library) for slot, media in [("01", "a"), ("02", "b")]]
+        first, second = [f.result()[0] for f in sends]
+    assert {job["id"] for job in (first, second)} == set(dist.jobs())
+    assert all(job["phase"] == "done" for job in dist.jobs().values())
+    with dist.occupy(["01"], "关注"):
+        with pytest.raises(ValueError, match="01 号手机"):
+            dist.resume(first["id"], True)
+        assert dist.resume(second["id"])["phase"] == "done"

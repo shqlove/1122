@@ -22,6 +22,7 @@ from .project_run import AnalysisBusy, analysis_lock, analysis_running
 from .projects import file_digest
 from .providers import ProviderError, run
 from .publication_history import publication_message
+from .publication_review import PublicationReview
 from .publish_plan import clean_text, copy_fields, validate_plan
 from .settings import desktop_directory, settings
 from .workbench import read_json, save_json
@@ -218,13 +219,14 @@ def _usb_position(row, *, verify_unique=False):
         return {"total_videos": len(entries), "reverse_index": index, "size": size}
 
 
-class DouyinPublish:
+class DouyinPublish(PublicationReview):
     def __init__(self, workspace, *, postprocess_root=None, library=None):
         self.distribution = PhoneDistribution(workspace, postprocess_root=postprocess_root)
         self.root = Path(workspace) / "douyin-publish"
         self.root.mkdir(parents=True, exist_ok=True)
         self._lease = None
         self._active_id = None
+        self._review_proofs = {}
         self._observations = {}
         self._media_candidates = {}
         self._library = library
@@ -311,9 +313,9 @@ class DouyinPublish:
             error = "无法连接效卫，请检查苹果投屏客户端和 API"
         return slots, online, error
 
-    @staticmethod
-    def _phones(slots, online):
-        return [{"slot": slot, "suffix": uid[-6:], "online": uid in online} for slot, uid in sorted(slots.items())]
+    def _phones(self, slots, online):
+        return [{"slot": slot, "suffix": uid[-6:], "online": uid in online,
+                 "operation": self.distribution.occupied(slot)} for slot, uid in sorted(slots.items())]
 
     def state(self):
         slots, online, error = self._device_state()
@@ -329,7 +331,7 @@ class DouyinPublish:
             if status == "verify":
                 phone["verify_job_id"] = target["verify_job_id"]
         return {"phones": phones, "distribution_batch_id": next(iter(receipts.values()), {}).get("id"), "batch": self._visible_batch(),
-                "busy": analysis_running(self.root), "error": error}
+                "pending_reviews": self.pending_reviews(), "busy": analysis_running(self.root), "error": error}
 
     def probe_screens(self):
         deadline = time.monotonic() + 6
@@ -344,7 +346,8 @@ class DouyinPublish:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise ValueError("效卫设备查询超时，请重测投屏")
-                    image = self._capture(online[uid]["serial"], timeout=remaining)
+                    with self.distribution.occupy([slot], "投屏检测"):
+                        image = self._capture(online[uid]["serial"], timeout=remaining)
                     ok = min(image.size) >= 32 and not _screen_asleep(image)
                     result.update(ok=ok, width=image.width, height=image.height, message="截图正常" if ok else "截图过小或近似纯色，请检查解锁状态")
                     image.thumbnail((160, 280))
@@ -389,7 +392,6 @@ class DouyinPublish:
                 stack.enter_context(analysis_lock(self.root))
             except AnalysisBusy as exc:
                 raise ValueError("已有抖音批次正在运行") from exc
-            stack.enter_context(self.distribution.writer())
             self._lease = stack.pop_all()
 
     def _release(self):
@@ -434,6 +436,9 @@ class DouyinPublish:
         with self._mutex:
             self._acquire()
             try:
+                self._lease.enter_context(self.distribution.occupy(slots, "发布预检"))
+                if self.distribution.bindings() != bound:
+                    raise ValueError("手机绑定已变化，请刷新")
                 self._recover_abandoned()
                 rows = [{"slot": slot, "uid": bound[slot], "status": "running", "step": "preflight", "detail": "待检查",
                          "account": "", "video": ""} for slot in sorted(set(slots))]
@@ -506,7 +511,7 @@ class DouyinPublish:
             row["target_file"] = job["file"]
             if job["phase"] in {"verify", "missing"}:
                 if verify_pending:
-                    # begin() owns the distribution writer; reuse its verification receipt and queue accounting.
+                    # begin() owns this phone. Only the affected job is merged into the ledger.
                     self.distribution._resume_locked(jobs, job_id, False, history=history)
                 if job["phase"] != "done":
                     row.update(target_status="verify", verify_job_id=job_id)
@@ -561,6 +566,11 @@ class DouyinPublish:
                 retry = batch and batch.get("confirmable") and batch["mode"] == "publish"
                 if not batch or batch["id"] != batch_id or (batch["mode"] != "prepare" and not retry) or batch["status"] != "finished":
                     raise ValueError("请确认最新一批已完成的预检查结果")
+                # Lock before reading assignment receipts so a parallel transfer cannot
+                # replace the selected phone's target between validation and confirmation.
+                selected = [row["slot"] for row in batch["rows"] if row["status"] == "ready"]
+                if selected:
+                    self._lease.enter_context(self.distribution.occupy(selected, "抖音发布"))
                 receipts = self._latest_distributions()
                 self._invalidate_after_cleanup(batch)
                 if not any(row["status"] == "ready" for row in batch["rows"]) and any(
@@ -1365,6 +1375,8 @@ class DouyinPublish:
                     reason = "原手机绑定已变化"
                 elif uid not in online:
                     reason = "手机离线"
+                elif operation := self.distribution.occupied(slot):
+                    reason = f"手机正在执行{operation}"
                 elif any(peer["slot"] != slot and peer.get("media_sha256") == row["media_sha256"]
                          and peer["status"] != "published" and peer.get("duplicate_reason") not in {"same_batch", "published"}
                          for peer in batch["rows"]):
@@ -1426,6 +1438,7 @@ class DouyinPublish:
                     row.update(candidate_id=identifier, status="published", detail="对应作品已核验发布",
                                cleanup_status="waiting", cleanup_detail="等待核对手机相册原片", cleanup_opened_at=None)
                     rows.append(row)
+                self._lease.enter_context(self.distribution.occupy(selected_slots, "相册清理"))
                 for row in rows:
                     try:
                         self._target(row)
