@@ -1353,6 +1353,12 @@ pre {
 .qc-panel ins { color: #17603b; background: #e7f6ec; }
 .qc-feedback { position: sticky; bottom: 0; background: white; border-top: 1px solid #dce1e6; padding: .65rem; }
 .queue-card { border: 1px solid hsl(var(--border)); padding: .65rem .8rem; border-radius: .6rem; background: white; }
+.phone-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: .45rem; margin: .4rem 0; }
+.phone-stages-row { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .65rem; padding: .45rem .65rem; background: #f6f8fa; border-radius: .45rem; font-size: .8rem; font-variant-numeric: tabular-nums; }
+.phone-stages-row label { display: inline-flex; align-items: center; gap: .3rem; }
+.phone-stages-row span { padding-left: .65rem; border-left: 1px solid #ced6df; }
+.phone-stages-row .is-ready { color: #116448; font-weight: 650; }
+.phone-stages-row small { color: #80520c; font-size: .75rem; }
 .queue-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap: 1rem; }
 .queue-columns li { padding: .5rem 0; border-top: 1px solid #ddd; overflow-wrap: anywhere; }
 .publish-plan { display: grid; gap: .45rem; padding: .5rem 0; min-width: 0; }

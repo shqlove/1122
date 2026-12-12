@@ -10,7 +10,7 @@ import { ReviewCard, type PendingReview } from "./PublicationReview";
 type Mode = "prepare" | "publish";
 type Phone = {
   slot: string; suffix: string; online: boolean; has_target: boolean; distribution_batch_id: string | null;
-  operation?: string; target_file: string; target_status: string; target_note: string; verify_job_id?: string;
+  published_count: number; ready_sha256?: string; operation?: string; target_file: string; target_status: string; target_note: string; verify_job_id?: string;
 };
 type Probe = {slot:string; online:boolean; ok:boolean; width:number; height:number; preview_url?:string; message:string};
 type Result = {
@@ -230,7 +230,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
 
   const error = actionError || refreshError || state?.error;
   return <div className="grid min-w-0 grid-cols-1 gap-3">
-    <PublishQueue occupied={occupied} connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={refresh}/>
+    <PublishQueue phones={phones} occupied={occupied} connected={connected} disabled={!connected || busy} onBusy={setQueueBusy} onDispatch={refresh}/>
     <Card>
       <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
         <Button size="sm" disabled={!connected || busy || !selected.length} onClick={() => {if (!muted) enableAudio(); void run(() => api("douyin_publish_start", selected));}}>
@@ -258,7 +258,7 @@ export function DouyinPublish({ connected, children, peerBusy = false, onOwnBusy
             </li>)}
           </ul>}
         </div>
-        <span className="muted text-xs">按最近分发记录核对待发成片。没有分发记录时，核对相册里唯一的视频。</span>
+        <span className="muted text-xs">已传待发布按每台手机最近一次分发的可发布目标统计。已发布按工作台核实的作品累计。</span>
         {(peerBusy || phoneBusy) && !publishRunning && <Badge variant="outline" role="status">手机操作进行中</Badge>}
         {state && <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新设备" disabled={busy}
           onClick={() => void refresh()}><RefreshCw aria-hidden="true" /></Button>}

@@ -341,10 +341,10 @@ const assert = require("node:assert/strict");
               if (name === "douyin_publish_state") {
                 return {
                   phones: [
-                    {slot:"01",suffix:"000001",online:true,operation:window.__follow,has_target:true,distribution_batch_id:"first",
-                      target_status:"ready",target_file:"第一条.mp4",target_note:"待发"},
-                    {slot:"02",suffix:"000002",online:true,has_target:!!window.__slot02Verified,distribution_batch_id:"second",
-                      target_file:"第二条.mp4",...(window.__slot02Verified ? {target_status:"ready",target_note:"待发"} :
+                    {slot:"01",suffix:"000001",online:true,operation:window.__follow,published_count:2,ready_sha256:"same",has_target:true,distribution_batch_id:"first",
+                      target_status:"ready",target_file:"第一条.mp4",target_note:"已传待发布"},
+                    {slot:"02",suffix:"000002",online:true,published_count:3,has_target:!!window.__slot02Verified,distribution_batch_id:"second",
+                      target_file:"第二条.mp4",...(window.__slot02Verified ? {target_status:"ready",target_note:"已传待发布"} :
                         {target_status:"verify",target_note:"待复核 USB",verify_job_id:"pending-slot-02"})},
                   ],
                   pending_reviews:window.__checkOld ? [{slot:"02",batch_id:"old",revision:"rev",account:"账号",title:"旧作品",submitted:1700000000}] : [],
@@ -850,7 +850,7 @@ const assert = require("node:assert/strict");
     {title:"实测标题",caption:"逐项确认的正文",hashtags:["#历史","#文化"],publish_mode:"scheduled",schedule_at:"2026-12-09 12:30"});
   await page.getByRole("region", {name:"本次分发结果"}).getByText("此前已核验，本次跳过").waitFor();
   await planDialog.getByRole("button", {name:"前往技能大全核对发布 →"}).click();
-  await page.getByRole("region", {name:"待发排期队列"}).waitFor();
+  await page.getByRole("region", {name:"手机分发与发布"}).waitFor();
   await page.getByRole("button", {name:"成片库",exact:true}).click();
   await page.getByRole("button", {name:"分发记录",exact:true}).click();
   await page.locator("summary").filter({hasText:"1 份 · 02 号"}).click();
@@ -915,11 +915,12 @@ const assert = require("node:assert/strict");
   await page.getByRole("button",{name:"选择筛选结果",exact:true}).click();
   await page.getByRole("button",{name:"为所选 20 条成片选择手机"}).click();
   await page.getByRole("button",{name:"交替分配给 01 / 02 号"}).click();
-  await page.getByText("已加入待发队列").waitFor();
+  await page.getByText("已加入待分发队列").waitFor();
   await page.getByRole("button",{name:"前往技能大全核对发布 →"}).click();
-  const queue = page.getByRole("region",{name:"待发排期队列"});
-  for (const s of ["01","02"]) await queue.getByText(s+" 号待发 10 条").waitFor();
-  await queue.getByText("管理队列与发布计划").click();
+  const queue = page.getByRole("region",{name:"手机分发与发布"});
+  const stats = s => queue.getByRole("group",{name:s+" 号发布统计"});
+  for (const s of ["01","02"]) await stats(s).getByText("待分发 10 条",{exact:true}).waitFor();
+  await queue.getByText("管理待分发队列与发布计划").click();
   const slotQueue = queue.getByRole("region",{name:"01 号队列"});
   const queueRow = slotQueue.getByRole("listitem").first();
   const firstName = await queueRow.locator("strong").textContent();
@@ -936,11 +937,11 @@ const assert = require("node:assert/strict");
   assert.equal(savedPlan[2].publish_mode, "draft");
   assert.deepEqual(savedPlan[2].hashtags, ["#历史","#文化"]);
   await slotQueue.getByRole("listitem").last().getByRole("button",{name:"移出队列"}).click();
-  await queue.getByText("01 号待发 9 条").waitFor();
+  await stats("01").getByText("待分发 9 条",{exact:true}).waitFor();
   await queue.getByLabel("02 号队首参与分发").uncheck();
   await queue.getByRole("button",{name:"取出下一批并分发到手机"}).click();
-  await queue.getByText("01 号待发 8 条").waitFor();
-  await queue.getByText("02 号待发 10 条").waitFor();
+  await stats("01").getByText("待分发 8 条",{exact:true}).waitFor();
+  await stats("02").getByText("待分发 10 条",{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(() => window.__calls.find(v => v[0] === "publish_queue_dispatch_next").slice(1)),
     [["01"],{"01":savedPlan[1]}]);
   await page.getByRole("button",{name:"成片库",exact:true}).click();
@@ -969,12 +970,18 @@ const assert = require("node:assert/strict");
   const phoneRows = page.getByRole("list", {name:"已绑定的手机"}).getByRole("listitem");
   const firstPhone = phoneRows.filter({has:page.getByLabel("选择 01 号发布")});
   const secondPhone = phoneRows.filter({has:page.getByLabel("选择 02 号发布")});
-  await firstPhone.getByText("待发：第一条.mp4", {exact:true}).waitFor();
+  await firstPhone.getByText("已传待发布：第一条.mp4", {exact:true}).waitFor();
   assert.equal(await firstPhone.getByRole("button", {name:"复核手机"}).count(), 0);
   await secondPhone.getByText("待复核 USB：第二条.mp4", {exact:true}).waitFor();
+  await stats("02").getByText("已传待发布 0 条", {exact:true}).waitFor();
   await page.getByLabel("选择 01 号发布").uncheck();
   await secondPhone.getByRole("button", {name:"复核手机",exact:true}).click();
-  await secondPhone.getByText("待发：第二条.mp4", {exact:true}).waitFor();
+  await secondPhone.getByText("已传待发布：第二条.mp4", {exact:true}).waitFor();
+  await stats("02").getByText("待分发 0 条", {exact:true}).waitFor();
+  await stats("02").getByText("已传待发布 1 条", {exact:true}).waitFor();
+  await stats("02").getByText("已发布 3 条", {exact:true}).waitFor();
+  assert.equal(await stats("02").getByRole("checkbox").isDisabled(),true);
+  assert.equal(await page.getByLabel("选择 02 号发布").isChecked(),true);
   assert.equal(await secondPhone.getByRole("button", {name:"复核手机"}).count(), 0);
   assert.equal(await page.getByLabel("选择 01 号发布").isChecked(), false);
   assert.deepEqual(await page.evaluate(() => window.__calls.filter(v=>v[0]==="phone_distribution_resume" && v[1]==="pending-slot-02")),

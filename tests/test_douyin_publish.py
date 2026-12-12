@@ -1429,3 +1429,40 @@ def test_review_requires_two_fresh_bound_screens_and_explicit_confirmation(sessi
     assert row["submitted"] == 2 and row["manual_review"]["previous_status"] == "submission_unknown"
     assert all((api.root / "batches" / f).is_file() for f in row["manual_review"]["evidence"])
     assert api.distribution._history().find(MEDIA["media_sha256"])["status"] == "published"
+
+
+def test_phone_stage_counts_include_direct_delivery_and_only_confirmed_posts(session, monkeypatch):
+    publisher, fake = session
+    dist = publisher.distribution
+    monkeypatch.setattr(phone_distribution, "devices", lambda: {"stable-02": {"serial": "live-02"}})
+    monkeypatch.setattr(phone_distribution, "find_on_phone", lambda *_: "/DCIM/IMG_0002.MOV")
+    clip = publisher.root.parent / "direct.mp4"
+    clip.write_bytes(b"direct")
+    sent, = dist.start({"02": "clip"}, {"clip": dict(kind="post", available=True, path=str(clip))})
+    assert not dist.queue_state()["slots"]["02"]
+    assert sent["phase"] == "done" and not sent.get("queue_entry_id")
+
+    def receipt(n, status, digest, slot="02", uid="stable-02", mode="publish"):
+        key = f"{n:032x}"
+        save_json(publisher.root / "batches" / f"{key}.json", {
+            "id": key, "mode": mode, "status": "finished", "created": n,
+            "rows": [dict(status=status, slot=slot, uid=uid, media_sha256=digest)]})
+
+    receipt(1, "published", "ab" * 32)
+    receipt(2, "published", "AB" * 32)
+    receipt(3, "published", "cd" * 32, mode="cleanup")
+    receipt(4, "published", "ef" * 32, uid="old-binding")
+    receipt(5, "published", "01" * 32, slot="01", uid="stable-01")
+    for n, status in enumerate(["draft_saved", "scheduled", "reviewing", "submission_unknown"], 6):
+        receipt(n, status, f"{n:064x}")
+    first, second = publisher.state()["phones"]
+    assert [phone["published_count"] for phone in (first, second)] == [1, 1]
+    assert second["target_note"] == "已传待发布" and second["has_target"]
+    assert second["ready_sha256"] == sent["sha256"]
+    receipt(10, "submission_unknown", sent["sha256"])
+    second = publisher.state()["phones"][1]
+    assert not second["has_target"] and second["published_count"] == 1
+    receipt(11, "published", sent["sha256"])
+    second = publisher.state()["phones"][1]
+    assert not second["has_target"] and second["published_count"] == 2
+    assert not second["ready_sha256"] and not fake.taps

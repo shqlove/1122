@@ -322,11 +322,14 @@ class DouyinPublish(PublicationReview):
         phones = self._phones(slots, online)
         receipts = self._latest_distributions()
         targets = [{"slot": p["slot"], "uid": slots[p["slot"]], "status": "running"} for p in phones]
-        self._set_distribution_targets(targets, receipts)
-        notes = {"ready": "待发", "verify": "待复核 USB", "already_published": "已发布过", "none": "无待发成片"}
+        history = self.distribution._history()
+        self._set_distribution_targets(targets, receipts, history=history)
+        notes = {"ready": "已传待发布", "verify": "待复核 USB", "already_published": "已发布", "none": "暂无分发记录"}
         for phone, target in zip(phones, targets):
             status = target["target_status"]
             phone.update(has_target=status == "ready", target_status=status, target_file=target.get("target_file", ""),
+                         published_count=history.published_count(phone["slot"], target["uid"]),
+                         ready_sha256=target["target"]["media_sha256"] if status == "ready" else None,
                          target_note=notes.get(status, target.get("detail", "")), distribution_batch_id=target["distribution_batch_id"])
             if status == "verify":
                 phone["verify_job_id"] = target["verify_job_id"]
@@ -484,9 +487,10 @@ class DouyinPublish(PublicationReview):
                     receipts.setdefault(item["slot"], batch)
         return receipts
 
-    def _set_distribution_targets(self, rows, receipts, *, verify_pending=False):
+    def _set_distribution_targets(self, rows, receipts, *, verify_pending=False, history=None):
         jobs = self.distribution.jobs() if receipts else {}
-        history = self.distribution._history() if receipts else None
+        if receipts and history is None:
+            history = self.distribution._history()
         for row in rows:
             receipt = receipts.get(row["slot"])
             row["distribution_batch_id"] = receipt["id"] if receipt else None

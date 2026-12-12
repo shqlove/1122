@@ -3,12 +3,13 @@ import { Button } from "@/components/ui/button";
 import { api } from "./lib/api";
 import { PublishPlanEditor, type PublishPlan } from "./PublishPlanEditor";
 
-type Entry = {id: string; media_id: string; file: string; publish_plan: PublishPlan};
+type Phone = {slot:string; has_target:boolean; published_count:number; ready_sha256?:string};
+type Entry = {id: string; sha256?: string; media_id: string; file: string; publish_plan: PublishPlan};
 type Queue = {slots: Record<string, Entry[]>; notices: string[]};
 const slots = ["01", "02"];
 
-export function PublishQueue({connected, disabled, onBusy, onDispatch, occupied}: {
-  occupied: string[];
+export function PublishQueue({connected, disabled, onBusy, onDispatch, phones, occupied}: {
+  phones: Phone[]; occupied: string[];
   connected: boolean; disabled: boolean; onBusy: (busy: boolean) => void; onDispatch: () => Promise<void>
 }) {
   const [queue, setQueue] = useState<Queue | null>(null);
@@ -41,19 +42,35 @@ export function PublishQueue({connected, disabled, onBusy, onDispatch, occupied}
     return run(() => api("publish_queue_reorder", slot, ids));
   }
   const selected = slots.filter(s => queue?.slots[s]?.length && !excluded.includes(s) && !occupied.includes(s));
-  return <section className="queue-card" aria-label="待发排期队列">
-    <div className="row wrap"><strong>待发排期队列</strong>
-      {queue && slots.map(s => <label key={s}><input type="checkbox" aria-label={s+" 号队首参与分发"}
-        checked={selected.includes(s)} disabled={disabled || !queue.slots[s].length || occupied.includes(s)}
-        onChange={e => setExcluded(current => e.target.checked ? current.filter(n => n!==s) : [...current,s])}/>
-        {s} 号待发 {queue.slots[s].length} 条{occupied.includes(s) && " · 占用中"}</label>)}
+  return <section className="queue-card" aria-label="手机分发与发布">
+    <div className="row wrap"><strong>手机分发与发布</strong>
       <Button size="sm" disabled={disabled || !!editing || !selected.length} onClick={() => run(() => api("publish_queue_dispatch_next", selected,
         Object.fromEntries(selected.map(s => [s,queue!.slots[s][0].id]))), true)}>取出下一批并分发到手机</Button>
-      <Button size="sm" variant="ghost" disabled={disabled} onClick={refresh}>刷新队列</Button>
+      <Button size="sm" variant="ghost" disabled={disabled}
+        onClick={() => void Promise.all([refresh(), onDispatch()])}>刷新统计</Button>
+    </div>
+    <div className="phone-stages">
+      {slots.map(s => {
+        const phone = phones.find(p => p.slot === s);
+        const entries = queue?.slots[s];
+        const overlap = phone?.ready_sha256 && entries?.some(e => e.sha256 === phone.ready_sha256);
+        return <div role="group" aria-label={s+" 号发布统计"} className="phone-stages-row" key={s}>
+          <strong>{s} 号</strong>
+          <label title="勾选这台手机，参与下一批队首分发">
+            <input type="checkbox" aria-label={s+" 号队首参与分发"}
+              checked={selected.includes(s)} disabled={disabled || !entries?.length || occupied.includes(s)}
+              onChange={e => setExcluded(current => e.target.checked ? current.filter(n => n!==s) : [...current,s])}/>
+            待分发 {entries?.length ?? "—"} 条
+          </label>
+          <span className={phone?.has_target ? "is-ready" : ""}>已传待发布 {phone ? Number(phone.has_target) : "—"} 条</span>
+          <span>已发布 {phone?.published_count ?? "—"} 条</span>
+          {overlap && <small>当前已传成片也在本机队列中</small>}
+        </div>;
+      })}
     </div>
     {error && <p className="notice error" role="alert">{error}</p>}
     {queue?.notices.map((n,i) => <p key={i} role="status">{n}</p>)}
-    {queue && slots.some(s => queue.slots[s].length > 0) && <details><summary>管理队列与发布计划</summary>
+    {queue && slots.some(s => queue.slots[s].length > 0) && <details><summary>管理待分发队列与发布计划</summary>
       <div className="queue-columns">{slots.map(s => <section key={s} aria-label={s+" 号队列"}><h4>{s} 号 iPhone</h4>
         <ol>{queue.slots[s].map((entry,i,rows) => <li key={entry.id}><strong>{i+1}. {entry.file}</strong>
           <div className="row wrap"><Button size="sm" variant="ghost" disabled={disabled || i===0} onClick={() => move(s,i,-1)}>上移</Button>

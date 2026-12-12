@@ -108,7 +108,7 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
     {state?.error && <p className="notice error" role="alert">{state.error}</p>}
     {!state && !error && <p role="status">正在读取设备和分发记录…</p>}
     {receipt && <section aria-label="本次分发结果"><h3>本次{receipt.action}结果</h3><Receipt batch={receipt}/></section>}
-    {(queued || receipt) && !history && <div className="row wrap">{queued && <span role="status">已加入待发队列</span>}
+    {(queued || receipt) && !history && <div className="row wrap">{queued && <span role="status">已加入待分发队列</span>}
       <Button onClick={goPublish}>前往技能大全核对发布 →</Button></div>}
     {!history && !receiptId && !queued && <>
       <div className="overflow-x-auto"><table className="w-full text-left">
@@ -150,7 +150,7 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
       <div className="row wrap"><Button disabled={!plansReady || !state || busy || !copies || !!unassigned.length} onClick={() => run(() => api("phone_distribution_start", assignments, Object.fromEntries(distributable.map(i => [i.id, plans[i.id]]))))}>
         {busy ? "正在处理…" : `确认分发 · ${copies} 份至 ${Object.keys(assignments).length} 台手机`}</Button>
         {!!unassigned.length && <small>还有 {unassigned.length} 条成片待选手机</small>}</div>
-      <fieldset disabled={busy || !plansReady} className="row wrap"><legend>加入待发排期队列</legend>
+      <fieldset disabled={busy || !plansReady} className="row wrap"><legend>加入待分发队列</legend>
         <Button variant="outline" onClick={() => enqueue("alternate")}>交替分配给 01 / 02 号</Button>
         {["01","02"].map(slot => <Button key={slot} variant="outline" onClick={() => enqueue(slot)}>全部排入 {slot} 号</Button>)}
       </fieldset>

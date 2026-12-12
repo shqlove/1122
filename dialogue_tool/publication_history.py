@@ -83,7 +83,11 @@ class PublicationHistory:
                         cleanup[key] = stamp, row["cleanup_status"]
 
         self._records = {}
+        self._published_by_phone = {}
         for row in published_rows:
+            digest = _digest(row.get("media_sha256"))
+            if row["status"] == "published" and digest and row.get("slot") and row.get("uid"):
+                self._published_by_phone.setdefault((row["slot"], row["uid"]), set()).add(digest)
             record = {
                 "status": row["status"] if row["status"] in _COMMITTED | {"draft_saved"} else "pending",
                 "slot": row.get("slot") or "",
@@ -97,6 +101,10 @@ class PublicationHistory:
                 previous = self._records.get(key)
                 if previous is None or self._priority(record) > self._priority(previous):
                     self._records[key] = record
+
+    def published_count(self, slot, uid):
+        """Confirmed files on this binding only; cleanup receipts never count as posts."""
+        return len(self._published_by_phone.get((slot, uid), ()))
 
     def _add_lineage(self, output, source):
         output, source = _digest(output), _digest(source)
