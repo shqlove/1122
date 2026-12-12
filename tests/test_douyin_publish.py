@@ -1554,3 +1554,62 @@ def test_usb_screenshot_rejects_wifi_and_ambiguous_device(monkeypatch):
     devices.extend([SimpleNamespace(udid="chosen", conn_type="usb")] * 2)
     with pytest.raises(ValueError, match="唯一匹配"):
         phone_distribution.usb_screenshot("chosen")
+
+
+def _profile_with_badge():
+    image = Image.new("RGB", (535, 1160), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((242, 1055, 293, 1097), radius=12, outline="#10131c", width=4)
+    draw.line((259, 1076, 276, 1076), fill="#10131c", width=4)
+    draw.line((267, 1068, 267, 1084), fill="#10131c", width=4)
+    draw.rounded_rectangle((389, 1053, 423, 1079), radius=12, fill="#ff2852")
+    return image
+
+
+def test_preflight_plus_with_unread_badge_is_navigation_only(session, monkeypatch):
+    api, fake = session
+    image = _profile_with_badge()
+    assert publishing._red_action_at(image, 75, 92.8)
+    monkeypatch.setattr(publishing, "usb_screenshot", lambda *_a, **_kw: image.copy())
+    batch = api.begin(["02"])["id"]
+    try:
+        def tap(x=50, selecting=True):
+            obs = api.screen(batch, "02")["observation_id"]
+            api.gesture(batch, "02", obs, "tap", x, 92.8, selecting_video=selecting)
+        with pytest.raises(ValueError, match="存草稿"):
+            tap()
+        api.open(batch, "02", "douyin")
+        with pytest.raises(ValueError, match="存草稿"):
+            tap(selecting=False)
+        with pytest.raises(ValueError, match="存草稿"):
+            tap(20)
+        assert not fake.taps
+        tap()
+        assert api._load(batch)["rows"][0]["step"] == "selecting_video"
+        with pytest.raises(ValueError, match="存草稿"):
+            tap()
+        assert len(fake.taps) == 1
+    finally:
+        api.end(batch)
+
+
+def test_profile_plus_recheck_stops_on_changed_screen_or_publish_page(session, monkeypatch):
+    api, fake = session
+    image = _profile_with_badge()
+    monkeypatch.setattr(publishing, "usb_screenshot", lambda *_a, **_kw: image.copy())
+    batch = api.begin([SLOT])["id"]
+    try:
+        api.open(batch, SLOT, "douyin")
+        seen = _observation(api, batch)
+        ImageDraw.Draw(image).rectangle((282, 1045, 520, 1118), fill="#ff2852")
+        with pytest.raises(ValueError, match="已变化"):
+            api.gesture(batch, SLOT, seen, "tap", 50, 92.8, selecting_video=True)
+        with pytest.raises(ValueError, match="过期"):
+            api.gesture(batch, SLOT, seen, "tap", 50, 92.8, selecting_video=True)
+        with pytest.raises(ValueError, match="未确认主页"):
+            api.gesture(batch, SLOT, _observation(api, batch), "tap", 50, 92.8, selecting_video=True)
+        with pytest.raises(ValueError, match="红色按钮"):
+            api.gesture(batch, SLOT, _observation(api, batch), "tap", 75, 92.8, selecting_video=True)
+        assert not fake.taps
+    finally:
+        api.end(batch)

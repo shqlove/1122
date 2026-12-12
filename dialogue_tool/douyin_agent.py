@@ -36,7 +36,7 @@ _PREFLIGHT = [
 ]
 _GESTURE = _tool('gesture', '按最新截图操作当前手机。发作品只允许在确认后的 phone_submit 工具执行。',
                  {'observation_id': _TEXT, 'kind': {'enum': ['tap', 'swipe_up', 'swipe_down', 'open_share']}, 'x': _COORD, 'y': _COORD,
-                  'selecting_video': {'type':'boolean', 'description':'预检从账号进入抖音选片时传 true'}},
+                  'selecting_video': {'type':'boolean', 'description':'仅在预检点击「我」页底部中央＋号时传 true'}},
                  ['observation_id', 'kind'])
 _RESUME = _tool('resume_prepared', '复核选片页。若截图显示锁屏、密码或解锁界面，传 locked=true 保留预检并结束本轮。',
                 {'observation_id': _TEXT, 'locked': {'type': 'boolean'}}, ['observation_id'])
@@ -148,7 +148,7 @@ def _run_phone(publish, batch, row, client, instructions):
                                       '从「我」核对账号和已有作品，再点「＋」进入相册，对照随附两帧和精确时长勾选唯一目标。')
             task = ('用户在技能大全发起检查。检查视频和账号。' + target_instruction +
                     '如果已有作品与目标高度吻合，记录 blocked 并写明证据。'
-                    '从账号进入选片页的点击传 selecting_video=true。停在选片页，记录 ready 时传唯一已选缩略图的 cover_box，等用户确认。')
+                    '仅在「我」页点底部中央＋号时传 selecting_video=true，坐标取＋号中心，消息角标不是发布按钮。停在选片页，记录 ready 时传唯一已选缩略图的 cover_box，等用户确认。')
         else:
             task = ('用户已确认本机计划。先截图并 phone_resume_prepared，点两次下一步进入最终页。'
                     '若首张图是锁屏、密码键盘或解锁提示，在 phone_resume_prepared 传 locked=true，立即结束等用户解锁。'

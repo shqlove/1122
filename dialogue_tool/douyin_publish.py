@@ -122,6 +122,46 @@ def _matches_photo_info(prepared, image):
     return delta.getextrema()[1] <= 8
 
 
+def _profile_plus_at(image, x, y):
+    """Match the outlined central navigation icon and the separate + inside it."""
+    if not (47 <= x <= 53 and 89 <= y <= 97):
+        return False
+    # A notification dot is narrow. Reject a full-width red publishing action.
+    if _red_action_at(image, 62, y) and _red_action_at(image, 86, y):
+        return False
+    import cv2
+    import numpy as np
+
+    width, height = image.size
+    left, top = round(width * .40), round(height * .86)
+    crop = image.crop((left, top, width - left, height)).convert("L")
+    dark = (np.asarray(crop) < 120).astype("uint8")
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+    for index, (bx, by, w, h, area) in enumerate(stats[1:], 1):
+        if not (.075 * width <= w <= .14 * width and 1.05 <= w / h <= 1.55
+                and .15 <= area / (w * h) <= .45):
+            continue
+        cx, cy = left + bx + w / 2, top + by + h / 2
+        if (abs(cx - width / 2) > .015 * width or abs(cx - x * width / 100) > .32 * w
+                or abs(cy - y * height / 100) > .40 * h):
+            continue
+        # The outer frame must surround a distinct centered cross.
+        frame = labels[by:by+h, bx:bx+w] == index
+        if not (frame[h//2, 0] and frame[h//2, -1] and frame[0, w//2] and frame[-1, w//2]):
+            continue
+        cross_id = labels[by + h//2, bx + w//2]
+        if cross_id in (0, index):
+            continue
+        px, py, pw, ph, ink = stats[cross_id]
+        if not (.24*w <= pw <= .48*w and .30*h <= ph <= .58*h and .8 <= pw/ph <= 1.25
+                and .20 <= ink/(pw*ph) <= .55):
+            continue
+        cross = labels[py:py+ph, px:px+pw] == cross_id
+        if cross[ph//2, :].mean() >= .85 and cross[:, pw//2].mean() >= .85:
+            return True
+    return False
+
+
 def _red_action_at(image, x, y):
     if x < 52 or y < 85:
         return False
@@ -842,8 +882,20 @@ class DouyinPublish(PublicationReview):
                 data = {"type": "10", "x": str(x), "y": str(y)}
             elif kind == "tap":
                 x, y = self._coordinates(x, y)
-                if (batch["mode"] == "prepare" and x < 52 and y >= 85
-                        and _red_action_at(observation["image"], 75, y)):
+                # A red unread badge at 75% can sit beside the profile's central +.
+                # Only a fresh, visually verified navigation tap may ignore that badge.
+                profile_plus = (batch["mode"] == "prepare" and row.get("step") == "checking_account"
+                                and selecting_video is True and 47 <= x <= 53 and 89 <= y <= 97)
+                if profile_plus:
+                    if not _profile_plus_at(observation["image"], x, y):
+                        raise ValueError("未确认主页底部中央的＋号，请重新截图核对，未点击")
+                    latest = self._phone_image(row, target)
+                    if (not _profile_plus_at(latest, x, y) or not _matches_screen(
+                            observation["screen"], _screen_regions(latest), ("cover", "draft_action", "actions"))):
+                        self._observations.pop(slot, None)
+                        raise ValueError("主页或底部导航已变化，请重新截图核对，未点击")
+                elif (batch["mode"] == "prepare" and x < 52 and y >= 85
+                      and _red_action_at(observation["image"], 75, y)):
                     raise ValueError("预检查不可点击发布页底部的存草稿按钮")
                 if (batch["mode"] == "publish" and row.get("next_taps", 0) >= 2
                         and (x < 52 and y >= 85
@@ -878,7 +930,7 @@ class DouyinPublish(PublicationReview):
                         raise ValueError("请核对系统说明或返回图库按钮后重试查看")
                     row[action] = True
                     self._save(batch)
-                if x >= 52 and y >= 85:
+                if not profile_plus and x >= 52 and y >= 85:
                     latest = self._phone_image(row, target)
                     red = _red_action_at(latest, x, y)
                     if (red != _red_action_at(observation["image"], x, y)
