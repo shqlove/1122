@@ -12,6 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 
 from . import providers
+from .agent_model import AGENT_MODEL
 from .project_run import analysis_running, workflow_lock
 from .workbench import read_json, save_json
 
@@ -197,7 +198,7 @@ class SceneTriage:
         suggestions = {r['line_id']: r['reason'] for r in verdict['repairs']}
         if verdict['triage_level'] == 'ai_suggest_repair' and not any(r['id'] in suggestions for r in lines):
             verdict.update(triage_level='ai_needs_human', reason='待修句未能定位，请人工复核')
-        verdict.update(character_accuracy=score, visual_checked=visual_done, contact_sheet=str(jpg), frame_seconds=times)
+        verdict.update(visual_model=AGENT_MODEL if visual_done else None, character_accuracy=score, visual_checked=visual_done, contact_sheet=str(jpg), frame_seconds=times)
         verdict['review_seconds'] = [t for t in verdict['review_seconds'] if 0 <= t <= target['duration']]
         if verdict['triage_level'] == 'ai_needs_human' and not verdict['review_seconds']:
             affected = {repair['line_id'] for repair in repairs}

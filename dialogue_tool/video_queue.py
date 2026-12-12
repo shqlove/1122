@@ -238,7 +238,7 @@ class VideoQueue:
             self._start(jid, lambda jid=jid: self._prepare(jid))
         return {'job_ids': jobs, 'batch_id': batch_id}
 
-    def _scene_plan(self, store, sheet, options):
+    def _scene_plan(self, store, sheet, options, *, audio_cache=None):
         options = options or {}
         keys = ('channel', 'limit', 'ratio', 'resolution', 'prompt_extend', 'use_context_ir', 'include_b_audio')
         sheet = normalize_sheet({**sheet, **{k: options[k] for k in keys if k in options}})
@@ -276,7 +276,7 @@ class VideoQueue:
             refs = [{'role': role, 'token': token, 'side': side, 'type': assets[slot]['kind'],
                      'path': assets[slot]['path'], 'sha256': assets[slot]['asset_id']}
                     for slot, role, side, token in WAN_BINDINGS if slot in assets]
-            wan_video.validate_references(refs, self.service.config)
+            wan_video.validate_references(refs, self.service.config, audio_cache=audio_cache)
             for part in parts:
                 wan_video.payload(dict(config, common_prompt=part['bound_prompt'], duration=part['duration']))
                 part.update(references=refs, estimated_fee_fen=wan_video.RATES[config['resolution']] * part['duration'])
@@ -298,6 +298,18 @@ class VideoQueue:
 
     def preview_scene_sheet(self, sheet_store, sheet, options):
         return self._scene_plan(sheet_store, sheet, options)[2]
+
+    def preview_scene_batch(self, store, sheets):
+        if not isinstance(sheets, list) or not 1 <= len(sheets) <= 50:
+            raise ValueError('每批请选择 1–50 张制作单')
+        results, audio_cache = [], {}
+        for sheet in sheets:
+            try:
+                quote = self._scene_plan(store, sheet, {}, audio_cache=audio_cache)[2]
+                results.append({k: v for k, v in quote.items() if k != 'segments'})
+            except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+                results.append({'error': str(exc)})
+        return results
 
     def create_from_scene_sheet(self, sheet_store, sheet, options):
         jobs = self._freeze_scene(sheet_store, sheet, options)

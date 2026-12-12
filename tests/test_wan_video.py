@@ -497,3 +497,17 @@ def test_reference_format_size_count_and_order(scene, monkeypatch, tmp_path):
     monkeypatch.setattr(wan, 'upload_media', lambda key, path: 'oss://tmp/' + path.name)
     result = wan.prepare_media('key', [refs[3], refs[0], refs[4], refs[1], refs[2]], queue.service.config)
     assert [m['type'] for m in result] == ['reference_image'] * 3 + ['reference_audio'] * 2
+
+def test_batch_preview_reuses_only_verified_audio_per_request(scene, monkeypatch):
+    queue, store, sheet = scene
+    calls, real_probe = [], wan.probe
+    def counted(path, ffprobe):
+        calls.append(path)
+        return real_probe(path, ffprobe)
+    monkeypatch.setattr(wan, 'probe', counted)
+    first, missing, second = queue.preview_scene_batch(store, [sheet, dict(sheet, assets={}), sheet])
+    assert 'error' in missing and first == second and 'segments' not in first
+    assert len(calls) == 2 and not queue.rows()
+    assert queue.preview_scene_batch(store, [sheet]) == [first] and len(calls) == 4
+    Path(calls[0]).write_bytes(b'changed')
+    assert '变化' in queue.preview_scene_batch(store, [sheet])[0]['error']

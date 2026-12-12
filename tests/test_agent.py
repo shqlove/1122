@@ -131,9 +131,9 @@ class FakeClient:
         self.calls.append((method, args))
         if method == 'model/list':
             return {'data': [
-                {'model': 'gpt-6.2-astra', 'isDefault': True, 'defaultReasoningEffort': 'high',
+                {'model': 'gpt-6.2-sol', 'isDefault': True, 'defaultReasoningEffort': 'high',
                  'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]},
-                {'model': 'gpt-6.2-sol', 'isDefault': False, 'defaultReasoningEffort': 'low',
+                {'model': 'gpt-6.3-astra', 'isDefault': False, 'defaultReasoningEffort': 'low',
                  'supportedReasoningEfforts': [{'reasoningEffort': 'low'}, {'reasoningEffort': 'medium'}]},
             ]}
         if method in ('thread/start', 'thread/resume'):
@@ -165,28 +165,28 @@ def test_live_contract_streams_persists_and_resumes_without_environment_tools(pr
     service, pid = project
     agent = AgentManager(service, FakeClient)
     catalog = agent.connect()
-    assert [model['model'] for model in catalog] == ['gpt-6.2-sol']
+    assert [model['model'] for model in catalog] == ['gpt-6.3-astra']
     assert catalog[0]['defaultReasoningEffort'] == 'medium'
     assert catalog[0]['supportedReasoningEfforts'] == [{'reasoningEffort': 'medium'}]
-    agent.send(pid, 'read', 'gpt-6.2-astra', 'high', ['first']);wait(agent)
+    agent.send(pid, 'read', 'gpt-6.2-sol', 'high', ['first']);wait(agent)
     start = next(args for method, args in agent.client.calls if method == 'thread/start')
-    assert start['model'] == 'gpt-6.2-sol'
+    assert start['model'] == 'gpt-6.3-astra'
     assert start['config']['model_reasoning_effort'] == 'medium'
     assert start['environments'] == []
     assert start['approvalPolicy'] == 'never'
     assert start['dynamicTools'] == dynamic_tools()
     turn = next(args for method, args in agent.client.calls if method == 'turn/start')
-    assert (turn['model'], turn['effort']) == ('gpt-6.2-sol', 'medium')
+    assert (turn['model'], turn['effort']) == ('gpt-6.3-astra', 'medium')
     assert json.loads(agent.client.responses[0]['contentItems'][0]['text'])['project_id'] == pid
     assert agent.state(pid)['messages'][-1]['text'] == '已读取两组。'
-    agent._session(pid).update(model='gpt-6.2-astra', effort='low')
+    agent._session(pid).update(model='gpt-6.2-sol', effort='low')
     agent._save(pid)
     restored = AgentManager(service, FakeClient);restored.connect()
     state = restored.state(pid)
-    assert (state['model'], state['effort']) == ('gpt-6.2-sol', 'medium')
+    assert (state['model'], state['effort']) == ('gpt-6.3-astra', 'medium')
     restored.send(pid, 'continue', 'test-model', 'low', ['first']);wait(restored)
     resume = next(args for method, args in restored.client.calls if method == 'thread/resume')
-    assert resume['model'] == 'gpt-6.2-sol'
+    assert resume['model'] == 'gpt-6.3-astra'
     assert resume['config']['model_reasoning_effort'] == 'medium'
     assert restored.state(pid)['busy'] is False
 

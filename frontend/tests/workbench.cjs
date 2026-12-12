@@ -186,6 +186,20 @@ const assert = require("node:assert/strict");
                 return asset;
               }
               if(name === "scene_preview") return "about:blank";
+              if(name === "scene_batch_preview") return args[0].map(s=>s.channel === "wan"
+                ? {total_fee_fen:840,warnings:[]} : {total_credits:70,warnings:[]});
+              if(name === "scene_propose" && args[1]==="director") return {result:{
+                director:{scene_prompt:"茶室窗边空镜"},a_look:"灰衣",b_look:"蓝衣",warnings:[],
+                shots:[{speaker:"A",focus:"A",text:"来了吗？",seconds:3,action:"放下杯子"}]
+              }};
+              if(name === "scene_propose" && args[1]==="review") return {result:{
+                dialogue:"逐镜复核",camera:"检查轴线",continuity:"检查茶杯",timing:"尾拍"
+              }};
+              if(name === "scene_generate_asset") return {asset_id:"draft-pic",kind:"image",name:"空镜图",verified:false};
+              if(name === "scene_propose") return {result:{
+                direct:{copy:"口播甲",selected:"A：来了吗？\nB：来了。"},
+                question:{copy:"口播乙",selected:"B：谁来了？\nA：是我。"}
+              }};
               if(name === "scene_queue_preview") {
                 if(args[1].channel !== "wan") return {total_credits:70,warnings:[],segments:[{
                   duration:13,estimated_credits:70,bound_prompt:"<Picture 1> <Picture 2> <Picture 3> <Audio 1>",references:[]
@@ -397,7 +411,7 @@ const assert = require("node:assert/strict");
               if (name === "agent_state")
                 return {
                   connected: !window.__disconnected,
-                  model: 'gpt-6.2-sol',
+                  model: 'gpt-6.3-astra',
                   effort: 'medium',
                   messages: window.__messages,
                   busy: !!window.__agentBusy,
@@ -480,7 +494,7 @@ const assert = require("node:assert/strict");
               if (name === "agent_approve") return true;
               if (name === "agent_models") { window.__disconnected = false; return [
                   {
-                    model: "gpt-6.2-sol",
+                    model: "gpt-6.3-astra",
                     defaultReasoningEffort: "medium",
                     supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
                   },
@@ -1229,7 +1243,7 @@ const assert = require("node:assert/strict");
   console.log('PASS: imported video analysis visible at 820x520 above 21 projects; correct API arguments; groups return to analysis');
   await page.getByRole('button', {name: '创作助手', exact: true}).click();
   await page.getByPlaceholder('描述你想完成的工作…').fill('切换后继续用之前的台词');
-  const modelLabel = page.getByText('gpt-6.2-sol · 中等', {exact: true});
+  const modelLabel = page.getByText('gpt-6.3-astra · 中等', {exact: true});
   await modelLabel.waitFor();
   await page.evaluate(() => { window.__agentBusy = true; });
   await page.getByRole('button', {name: '停止', exact: true}).waitFor();
@@ -1243,7 +1257,7 @@ const assert = require("node:assert/strict");
   await page.getByRole('button', {name: '发送', exact: true}).click();
   const sent = await page.evaluate(() => window.__calls.filter(v => v[0] === 'agent_send').at(-1));
   assert.equal(sent[1], '切换后继续用之前的台词');
-  assert.deepEqual(sent.slice(2, 4), ['gpt-6.2-sol', 'medium']);
+  assert.deepEqual(sent.slice(2, 4), ['gpt-6.3-astra', 'medium']);
   assert.equal(sent[5], 'other');
   assert.equal(await page.evaluate(() => window.__calls.filter(v => v[0] === 'agent_new_chat').length), 0);
   assert.deepEqual(errors, []);
@@ -1571,10 +1585,37 @@ const assert = require("node:assert/strict");
   console.log('PASS: cross-project batch handoff, repeated group IDs, saved scope, partial failure retry, exact payment preview, reversible deletion and compact UI');
   await page.getByRole('button',{name:'双人场景制作',exact:true}).click();
   await page.getByRole('button',{name:'新建制作单'}).click();
+  await page.getByLabel("完整口播文案").fill("口播原文");
+  const beforeDraft=await page.evaluate(()=>window.__calls.length);
+  await page.getByRole("button",{name:"1 · 生成两版对白"}).click();
+  await page.getByRole("button",{name:"采用主角直接开场"}).waitFor();
+  assert.equal(await page.getByLabel("完整口播文案").inputValue(),"口播原文");
+  await page.locator(".scene-astra").screenshot({path:path.join(validation,"astra-proposals.png")});
+  await page.getByRole("button",{name:"采用主角直接开场"}).click();
+  assert.equal(await page.getByLabel("排镜用对白").inputValue(),"A：来了吗？\nB：来了。");
+  assert.equal(await page.getByLabel("完整口播文案").inputValue(),"口播甲");
+  assert.equal(await page.evaluate(n=>window.__calls.slice(n).some(([k])=>/scene_(save|enqueue|generate_asset)/.test(k)),beforeDraft),false);
   await page.getByLabel('制作单名称').fill('场景回归');
   await page.getByLabel('A · 主角',{exact:true}).fill('甲');
   await page.getByLabel('B · 配角',{exact:true}).fill('乙');
   await page.getByLabel('场景设定',{exact:true}).fill('茶室窗边');
+  await page.getByRole("button",{name:"2 · 按选定对白排镜"}).click();
+  const replace = page.getByRole("button",{name:"替换分镜、定妆词和导演记录"});
+  await replace.waitFor();
+  assert.equal(await page.getByLabel('台词',{exact:true}).inputValue(),"");
+  await page.getByLabel("制作单名称").fill("草稿已改");
+  assert.equal(await replace.count(),0);
+  await page.getByLabel("制作单名称").fill("场景回归");
+  await page.getByRole("button",{name:"2 · 按选定对白排镜"}).click();
+  await replace.click();
+  assert.equal(await page.getByLabel('台词',{exact:true}).inputValue(),"来了吗？");
+  await page.getByRole("button",{name:"3 · 复核当前分镜"}).click();
+  await page.getByRole("button",{name:"记录复核建议"}).click();
+  await page.getByText("用 Codex 内置生图生成单张素材").click();
+  await page.getByRole("button",{name:"生成统一场景图"}).click();
+  await page.getByRole("button",{name:"绑定到当前制作单"}).waitFor();
+  assert.equal(await page.evaluate(n=>window.__calls.slice(n).some(([k])=>/scene_(save|enqueue|verify_asset)/.test(k)),beforeDraft),false);
+  console.log('PASS: Astra draft requires explicit adoption, invalidates stale suggestions, preserves manual asset review');
   await page.getByLabel('台词',{exact:true}).fill('我来说，你听。');
   await page.getByLabel('画面拍谁').selectOption('B');
   await page.getByText('第 1 段 · 镜头 1 · 预计 3 秒').waitFor();

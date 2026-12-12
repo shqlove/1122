@@ -67,6 +67,7 @@ def test_confirmed_triage_shared_sha_and_manual_approval(qc_media, monkeypatch, 
     assert len(asr) == 1 and len(visual) == 2
     rec = api.qc_state(first['id'])['record']
     triage = rec['ai_triage']
+    assert triage['visual_model'] == 'gpt-6.3-astra'
     assert triage['triage_level'] == 'ai_suggest_repair' and triage['character_accuracy'] == .9
     assert triage['frame_seconds'] == [1,1.5,2,2.5,3.5] and Path(triage['contact_sheet']).is_file()
     assert rec['lines'][1]['status'] == 'repair_audio' and rec['lines'][1]['source'] == 'ai_triage'

@@ -291,6 +291,14 @@ class DesktopAPI(WorkbenchMixin):
         return {'sheets': sheets, 'assets': assets,
                 'timings': {s['id']: self._scene_timing(s) for s in sheets}}
 
+    def scene_propose(self, sheet, stage):
+        from .scene_astra import propose
+        return propose(self._service.config, sheet, stage)
+
+    def scene_generate_asset(self, sheet, slot):
+        from .scene_astra import generate_asset
+        return generate_asset(self._service.config, self._scene_store(), sheet, slot)
+
     def scene_save(self, sheet):
         return self._scene_store().save(sheet)
 
@@ -326,6 +334,9 @@ class DesktopAPI(WorkbenchMixin):
 
     def scene_image_prompts(self, sheet):
         return image_prompts(sheet)
+
+    def scene_batch_preview(self, sheets):
+        return self._video_jobs().preview_scene_batch(self._scene_store(), sheets)
 
     def scene_queue_preview(self, sheet, options):
         return self._video_jobs().preview_scene_sheet(self._scene_store(), sheet, options)

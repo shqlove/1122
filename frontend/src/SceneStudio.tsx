@@ -7,6 +7,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "./lib/api";
 import { requestId } from "./VideoStudio";
 
+import { SceneAssistant } from "./SceneAssistant";
 import { SceneCards, slots, useScenePreview, type Timing } from "./SceneCards";
 
 type Shot = {
@@ -432,15 +433,16 @@ export function SceneStudio({
   async function previewBatch() {
     let fen = 0, credits = 0, count = 0;
     const lines: string[] = [];
-    for (const sheet of chosen) {
-      try {
-        const quote = await api("scene_queue_preview", sheet, generationOptions(sheet));
+    const quotes = await api("scene_batch_preview", chosen);
+    for (const [index, sheet] of chosen.entries()) {
+      const quote = quotes[index];
+      if (quote.error !== undefined) {
+        lines.push(sheet.name + " · " + quote.error);
+      } else {
         fen += quote.total_fee_fen || 0;
         credits += quote.total_credits || 0;
         count++;
         lines.push(...quote.warnings.map((w: string) => sheet.name + " · " + w));
-      } catch (e) {
-        lines.push(sheet.name + " · " + String(e));
       }
     }
     setReport([`已预览 ${count}/${chosen.length} 张 · 预计 ¥${(fen / 100).toFixed(2)} + ${credits} 积分`, ...lines]);
@@ -603,6 +605,10 @@ export function SceneStudio({
       </div>
       <section>
         <label>完整口播文案<Textarea value={form.source_copy?.final || ""} onChange={e => edit({source_copy: {...form.source_copy, final: e.target.value}})}/></label>
+        <SceneAssistant key={form.id} form={form} edit={edit} bind={(slot, asset) => {
+          setAssets(prev => [...prev.filter(v => v.asset_id !== asset.asset_id), asset]);
+          pick(slot, asset.asset_id, asset.verified);
+        }}/>
         <h2>角色与场景</h2>
         <div className="scene-fields">
           <label>
@@ -754,6 +760,7 @@ export function SceneStudio({
             <label>
               台词
               <Textarea
+                aria-label="台词"
                 value={s.text}
                 onChange={(e) => changeShot(i, { text: e.target.value })}
               />

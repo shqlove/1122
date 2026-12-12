@@ -24,7 +24,7 @@ def test_phone_tasks_use_phase_effort_and_scoped_tools(mode):
     client = Client()
     douyin_agent._run_phone(None, {'mode': mode}, {'slot': '01'}, client, 'test skill')
     (_, thread), (_, turn) = client.calls
-    assert thread['model'] == turn['model'] == 'gpt-6.2-sol'
+    assert thread['model'] == turn['model'] == 'gpt-6.3-astra'
     assert thread['config']['model_reasoning_effort'] == turn['effort'] == ('medium' if mode == 'publish' else 'low')
     names = {tool['name'] for tool in thread['dynamicTools']}
     for tool in ('phone_input_text', 'phone_text_echo', 'phone_submit'):

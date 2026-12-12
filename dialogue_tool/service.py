@@ -8,6 +8,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
+from .agent_model import AGENT_MODEL, AGENT_EFFORT
 from .projects import ProjectRepository, assert_source_unchanged, character_filter, export_groups, original_frame, normalize_character_groups
 from .providers import ANALYSIS_SCHEMA, ProviderError, analyze_images, request_images, validate_analysis
 from .dialogue_analysis import (CLUSTER_SCHEMA, consolidate_dialogues, pair_span, refinement_frames,
@@ -403,7 +404,7 @@ class Service:
                         '前述pair字段规则仅供后续阶段使用，本轮以角色定位schema为准。')
         key = hashlib.sha256(json.dumps({'kind': kind, 'frames': [(f['id'], f['seconds']) for f in frames],
                                          'source': project['source_sha256'], 'context': context,
-                                         'references': [(r['role'], r['digest']) for r in references], 'version': 4}, sort_keys=True).encode()).hexdigest()
+                                         'references': [(r['role'], r['digest']) for r in references], 'version': 4, 'model': AGENT_MODEL, 'effort': AGENT_EFFORT}, sort_keys=True).encode()).hexdigest()
         cache = project.setdefault('analysis_cache', {})
         used = project.setdefault('analysis_used_keys', [])
         if key not in used:

@@ -189,15 +189,23 @@ def upload_media(key, file_path, content_type=None):
     return 'oss://' + object_key
 
 
-def validate_audio_lengths(files, config):
+def validate_audio_lengths(files, config, *, audio_cache=None):
     durations = []
     for ref, path in files:
         if ref['type'] != 'audio':
+            continue
+        # Only cache after validate_references has checked SHA-256. Converted
+        # audio always goes through an independent probe before upload.
+        key = (ref.get('sha256'), path.suffix.lower())
+        if audio_cache is not None and key in audio_cache:
+            durations.append((ref['role'], audio_cache[key]))
             continue
         info = probe(path, config['ffprobe'])
         seconds = float(info.get('format', {}).get('duration', 0))
         if not math.isfinite(seconds) or seconds <= 0 or not any(s.get('codec_type') == 'audio' for s in info['streams']):
             raise WanError(f"{ref['role']}参考音频无有效音轨或时长")
+        if audio_cache is not None:
+            audio_cache[key] = seconds
         durations.append((ref['role'], seconds))
     total = math.fsum(d for _, d in durations)
     if total > 15:
@@ -205,7 +213,7 @@ def validate_audio_lengths(files, config):
         raise WanError(f'参考音频{detail}，合计 {total:.3f} 秒，超过 15 秒。请压缩音频时长或取消勾选配角音色')
 
 
-def validate_references(refs, config):
+def validate_references(refs, config, *, audio_cache=None):
     ordered = [r for kind in ('image', 'audio') for r in refs if r['type'] == kind]
     audio_count = sum(r['type'] == 'audio' for r in ordered)
     if len(ordered) != len(refs) or audio_count > 5 or len(refs) - audio_count > 10:
@@ -220,7 +228,7 @@ def validate_references(refs, config):
             raise WanError(f"{ref['role']}参考文件缺失、为空或超过 {limit} MiB")
         if _sha(path) != ref['sha256']:
             raise WanError(f"{ref['role']}冻结文件 SHA-256 已变化")
-    validate_audio_lengths([(r, Path(r['path'])) for r in ordered], config)
+    validate_audio_lengths([(r, Path(r['path'])) for r in ordered], config, audio_cache=audio_cache)
     return ordered
 
 

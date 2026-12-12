@@ -292,7 +292,7 @@ export function SceneQcPanel({
       </section>
       <section>
         <h3>逐句复核台账</h3>
-        {record.ai_triage && <p className="notice">AI 预审 · {record.ai_triage.reason}
+        {record.ai_triage && <p className="notice">AI 预审 · {record.ai_triage.visual_model && record.ai_triage.visual_model + " · "}{record.ai_triage.reason}
           {record.ai_triage.character_accuracy != null && ` · 字符准确率 ${(record.ai_triage.character_accuracy*100).toFixed(1)}%`}
           {record.ai_triage.review_seconds?.length > 0 && ` · 重点复核 ${record.ai_triage.review_seconds.join("、")} 秒`}
           {!record.ai_triage.visual_checked && " · 仅转写与媒体检查"}</p>}
