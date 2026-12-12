@@ -68,7 +68,7 @@ const assert = require("node:assert/strict");
         context_ir: true,
       },
       {
-        id: "post1",
+        id: "post1", output_sha256:"file-hash",
         kind: "post",
         project_id: "p1",
         project_name: p.name,
@@ -338,6 +338,23 @@ const assert = require("node:assert/strict");
               if (name === "douyin_review_capture")
                 return {token:args[3] ? "work" : "profile",url:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="};
               if (name === "douyin_review_confirm") {window.__checkOld = false; return true;}
+              if (name === "douyin_publication_center") {
+                const common = {slot:"02",file:"final.mp4",media_id:"post1",time:1700000000,hashtags:["#生活"],
+                  account:"",duration:15,overlap:[],evidence:[],digest:"file-hash"};
+                return {reviews:[], rows:[
+                  {...common,status:"published",batch_id:"old",title:"",excerpt:"如果没有天赋，那就不断的重复",account:"旧账号"},
+                  {...common,status:"uploaded",title:"新作",selection:"new"},
+                  {...common,status:"uploaded",title:"早期分发作品",selection:"chosen",overlap:["draft_saved"]},
+                ]};
+              }
+              if (name === "douyin_prepare_selected") {
+                return window.__douyinBatch = {
+                  id:"selected",mode:"prepare",status:"finished",created:1700000000,
+                  rows:[{slot:"02",status:"ready",account:"测试账号",video:"chosen.mp4"}],
+                  warnings:[{slot:"02",previous_slot:"01",account:"其他账号",title:"前作",reasons:["跨账号文案相同"]}],
+                  warning_token:"checked"
+                };
+              }
               if (name === "douyin_publish_state") {
                 return {
                   phones: [
@@ -1182,6 +1199,33 @@ const assert = require("node:assert/strict");
   await earlierPhone.getByText("已移至最近删除", {exact:true}).waitFor();
   assert.equal(await page.evaluate(() => window.__calls.filter(v => v[0] === "douyin_auto_cleanup_start").length), 1);
   await page.keyboard.press("Escape");
+  await page.getByRole("button",{name:"发布中心",exact:true}).click();
+  await page.getByText(/字幕摘录 · 如果没有天赋/).waitFor();
+  await page.getByLabel("发布账号",{exact:true}).selectOption("旧账号");
+  assert.equal(await page.locator(".pub-record").count(),1);
+  await page.getByRole("button",{name:"补录历史",exact:true}).click();
+  assert.ok(await page.getByRole("button",{name:"确认补录"}).isDisabled());
+  await page.getByLabel(/已在抖音核对原账号/).check();
+  await page.getByLabel("补录标题").fill("已核实作品");
+  assert.ok(await page.getByRole("button",{name:"确认补录"}).isDisabled());
+  await page.getByRole("button",{name:"取消",exact:true}).click();
+  await page.locator(".pub-stats button").filter({hasText:/已传待发布\s*2/}).click();
+  await page.getByText("早期分发作品",{exact:true}).waitFor();
+  assert.equal(await page.locator(".pub-record").count(),2);
+  await page.getByLabel("搜索发布记录").fill("早期");
+  await page.getByRole("button",{name:"预检这一条"}).click();
+  await page.getByText(/跨账号文案相同/).waitFor();
+  const confirmChosen = page.getByRole("button",{name:"确认公开发布 1 台",exact:true});
+  assert.ok(await confirmChosen.isDisabled());
+  await page.getByLabel(/已核对相似作品/).check();
+  assert.ok(await confirmChosen.isEnabled());
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(v=>v[0]==="douyin_prepare_selected")),
+    [["douyin_prepare_selected","02","chosen",false]]);
+  assert.equal(await page.evaluate(()=>window.__calls.filter(v=>v[0]==="douyin_publish_confirm").length),2);
+  await stats("02").getByText("已发布 3 条",{exact:true}).click();
+  await page.getByText(/字幕摘录 · 如果没有天赋/).waitFor();
+  assert.equal(await page.getByLabel("发布手机").inputValue(),"02");
+  console.log("PASS: publication history, manual guard, transfer selection and similarity review without submission");
   await page.setViewportSize(beforeSkillsViewport);
   console.log('PASS: publish and cleanup lock each other immediately, recheck stale preflight, and preserve read-only cleanup history');
   await page.getByRole("button", {name:"成片库",exact:true}).click();
@@ -1201,7 +1245,7 @@ const assert = require("node:assert/strict");
   await page.getByRole("button",{name:"为所选 2 条成片选择手机"}).click();
   await page.getByLabel("final.mp4 发给 01 号").check();
   await page.getByLabel("TeaRoom.MP4 发给 02 号").check();
-  const crowded = page.getByRole("alert").filter({hasText:"自动发布阻塞"});
+  const crowded = page.getByRole("alert").filter({hasText:"逐条选择预检"});
   assert.equal(await crowded.count(),0);
   await page.getByLabel("TeaRoom.MP4 发给 01 号").check();
   await crowded.waitFor();
@@ -1247,7 +1291,8 @@ const assert = require("node:assert/strict");
   });
   assert.deepEqual(errors, []);
   await page.setViewportSize({ width: 820, height: 520 });
-  for (let index = 0; index < 8; index++) {
+  const mainNavCount = await page.locator("nav > .nav-item").count();
+  for (let index = 0; index <= mainNavCount; index++) {
     await page.locator('.nav-item').nth(index).click();
     const overflow = await page.locator('.main-content').evaluate(el => el.scrollWidth - el.clientWidth);
     assert.ok(overflow <= 1, `Page ${index} overflows the small window by ${overflow}px`);

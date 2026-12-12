@@ -253,7 +253,7 @@ class PhoneDistribution:
                 if media_id in plans:
                     jobs[key]["publish_plan"] = rows[-1]["publish_plan"] = plans[media_id]
                 if recorded_output == digest:
-                    jobs[key].update({k: item.get(k) for k in ("model", "provider", "scene_sheet_id", "qc_scene_sheet_id")})
+                    jobs[key].update({k: item.get(k) for k in ("model", "provider", "scene_sheet_id", "qc_scene_sheet_id", "sheet_revision")})
             self._commit_jobs(jobs, [r["job_id"] for r in rows])
             batch_id = self._run_batch(jobs, rows, "分发", history=history)
             return [dict(jobs[row["job_id"]], batch_id=batch_id) for row in rows]

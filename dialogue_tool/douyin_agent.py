@@ -139,14 +139,14 @@ def _run_phone(publish, batch, row, client, instructions):
         context = {key: row.get(key) for key in ('slot', 'account', 'video', 'media_sha256', 'detail',
                                                   'generated', 'target', 'duration_seconds', 'publish_plan')}
         if mode == 'prepare':
-            target_instruction = ('本机记录的 target 是最近一次分发为本机确认的成片。相册可同时有旧视频。'
+            target_instruction = ('本机记录的 target 是本次指定成片，可能来自较早的分发。相册可同时有旧视频。'
                                   '按这条记录的 USB 文件名和哈希，并对照手机照片详情与参考帧，唯一确认本次目标。'
                                   '仅勾选目标这一条。无法准确定位时给出原因，不选其他视频。' if row.get('target') else
                                   '相册只存在一个可确认的待发视频时，勾选这一条。')
             if row.get('usb_preverified'):
                 target_instruction = ('后端已回读 USB 真字节并核对本地成片。直接 phone_open(app="douyin")，'
                                       '从「我」核对账号和已有作品，再点「＋」进入相册，对照随附两帧和精确时长勾选唯一目标。')
-            task = ('用户在技能大全发起检查。检查视频和账号。' + target_instruction +
+            task = ('用户在工作台发起检查。检查视频和账号。' + target_instruction +
                     '如果已有作品与目标高度吻合，记录 blocked 并写明证据。'
                     '仅在「我」页点底部中央＋号时传 selecting_video=true，坐标取＋号中心，消息角标不是发布按钮。停在选片页，记录 ready 时传唯一已选缩略图的 cover_box，等用户确认。')
         else:

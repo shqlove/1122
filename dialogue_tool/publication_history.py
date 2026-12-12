@@ -32,6 +32,7 @@ class PublicationHistory:
     def __init__(self, workspace, *, postprocess_root=None, lineages=None):
         workspace = Path(workspace)
         self._lineages = {}
+        self.exports = {}
         if lineages is None:
             post_root = Path(postprocess_root or settings()["postprocess_root"])
             for path in (post_root / "batches").glob("*/manifest.json"):
@@ -43,11 +44,15 @@ class PublicationHistory:
                 if isinstance(manifest, dict) and isinstance(manifest.get("jobs"), list):
                     for job in manifest["jobs"]:
                         if isinstance(job, dict):
+                            digest = _digest(job.get("outputSha256"))
+                            if digest:
+                                self.exports[digest] = job
                             self._add_lineage(job.get("outputSha256"), job.get("sourceSha256") or job.get("source_sha256"))
         else:
             for output, source in lineages.items():
                 self._add_lineage(output, source)
 
+        self.job_metadata = {}
         jobs_path = workspace / "phone-distribution" / "jobs.json"
         if jobs_path.is_file():
             try:
@@ -59,11 +64,15 @@ class PublicationHistory:
                 if isinstance(jobs, dict):
                     for job in jobs.values():
                         if isinstance(job, dict):
+                            digest = _digest(job.get("sha256"))
+                            if digest and (job.get("qc_scene_sheet_id") or job.get("scene_sheet_id")):
+                                self.job_metadata[digest] = job
                             self._add_lineage(job.get("sha256"), job.get("source_sha256"))
 
-        published_rows = []
+        self.events = []
         cleanup = {}
-        for path in (workspace / "douyin-publish" / "batches").glob("*.json"):
+        root = workspace / "douyin-publish"
+        for path in [*(root / "batches").glob("*.json"), *(root / "manual").glob("*.json")]:
             try:
                 batch = read_json(path)
             except (OSError, ValueError) as exc:
@@ -74,7 +83,7 @@ class PublicationHistory:
                 if not isinstance(row, dict):
                     raise ValueError("抖音发布历史格式无效，请先核对发布记录")
                 if batch.get("mode") == "publish" and row.get("status") in _ACTIVE_PUBLICATIONS | {"draft_saved"}:
-                    published_rows.append(row)
+                    self.events.append(dict(row, batch_id=path.stem, manual=path.parent.name == "manual"))
                     self._add_lineage(row.get("media_sha256"), row.get("source_sha256"))
                 if batch.get("mode") == "cleanup" and row.get("cleanup_status"):
                     key = self._cleanup_identity(row)
@@ -84,15 +93,15 @@ class PublicationHistory:
 
         self._records = {}
         self._published_by_phone = {}
-        for row in published_rows:
+        for row in self.events:
             digest = _digest(row.get("media_sha256"))
-            if row["status"] == "published" and digest and row.get("slot") and row.get("uid"):
-                self._published_by_phone.setdefault((row["slot"], row["uid"]), set()).add(digest)
+            if row["status"] == "published" and (digest or row["manual"]) and row.get("slot") and row.get("uid"):
+                self._published_by_phone.setdefault((row["slot"], row["uid"]), set()).add(digest or row["batch_id"])
             record = {
                 "status": row["status"] if row["status"] in _COMMITTED | {"draft_saved"} else "pending",
                 "slot": row.get("slot") or "",
                 "account": row.get("account") or "",
-                "published_at": row.get("updated") or row.get("submitted") or None,
+                "published_at": row.get("submitted") or row.get("updated") or None,
             }
             cleanup_status = cleanup.get(self._cleanup_identity(row), (0, row.get("cleanup_status")))[1]
             if cleanup_status:

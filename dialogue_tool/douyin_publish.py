@@ -21,6 +21,7 @@ from .phone_distribution import PhoneDistribution, devices, request, usb_screens
 from .project_run import AnalysisBusy, analysis_lock, analysis_running
 from .projects import file_digest
 from .providers import ProviderError, run
+from .publication_center import PublicationCenter, warnings
 from .publication_history import publication_message
 from .publication_review import PublicationReview
 from .publish_plan import clean_text, copy_fields, validate_plan
@@ -259,7 +260,7 @@ def _usb_position(row, *, verify_unique=False):
         return {"total_videos": len(entries), "reverse_index": index, "size": size}
 
 
-class DouyinPublish(PublicationReview):
+class DouyinPublish(PublicationReview, PublicationCenter):
     def __init__(self, workspace, *, postprocess_root=None, library=None):
         self.distribution = PhoneDistribution(workspace, postprocess_root=postprocess_root)
         self.root = Path(workspace) / "douyin-publish"
@@ -360,20 +361,32 @@ class DouyinPublish(PublicationReview):
     def state(self):
         slots, online, error = self._device_state()
         phones = self._phones(slots, online)
-        receipts = self._latest_distributions()
+        batches = self.distribution.batches()
+        receipts = self._latest_distributions(batches)
         targets = [{"slot": p["slot"], "uid": slots[p["slot"]], "status": "running"} for p in phones]
         history = self.distribution._history()
         self._set_distribution_targets(targets, receipts, history=history)
+        transfers = self._transfers(history, slots, batches)
+        batch = self._visible_batch()
+        if batch and batch["status"] == "finished":
+            alerts, token = warnings(batch, history)
+            if alerts:
+                batch.update(warnings=alerts, warning_token=token)
         notes = {"ready": "已传待发布", "verify": "待复核 USB", "already_published": "已发布", "none": "暂无分发记录"}
         for phone, target in zip(phones, targets):
             status = target["target_status"]
+            uploaded = [t["media_sha256"] for t in transfers if t["slot"] == phone["slot"] and t["status"] == "uploaded"]
+            events = [r for r in history.events if r.get("slot") == phone["slot"] and r.get("uid") == target["uid"]]
+            phone.update(uploaded=uploaded,
+                         draft_count=len({r.get("media_sha256") for r in events if r["status"] == "draft_saved"}),
+                         pending_count=len({r.get("media_sha256") for r in events if r["status"] in {"submission_unknown", "reviewing"}}))
             phone.update(has_target=status == "ready", target_status=status, target_file=target.get("target_file", ""),
                          published_count=history.published_count(phone["slot"], target["uid"]),
                          ready_sha256=target["target"]["media_sha256"] if status == "ready" else None,
                          target_note=notes.get(status, target.get("detail", "")), distribution_batch_id=target["distribution_batch_id"])
             if status == "verify":
                 phone["verify_job_id"] = target["verify_job_id"]
-        return {"phones": phones, "distribution_batch_id": next(iter(receipts.values()), {}).get("id"), "batch": self._visible_batch(),
+        return {"phones": phones, "distribution_batch_id": next(iter(receipts.values()), {}).get("id"), "batch": batch,
                 "pending_reviews": self.pending_reviews(), "busy": analysis_running(self.root), "error": error}
 
     def probe_screens(self):
@@ -407,15 +420,27 @@ class DouyinPublish(PublicationReview):
             return list(pool.map(probe, sorted(slots.items())))
 
     def preview_path(self, batch_id, slot, kind):
-        if slot not in ("01", "02") or kind not in ("prepared", "cover"):
+        if slot not in ("01", "02") or kind not in ("prepared", "cover", "armed", "result", "verification", "account", "work"):
             raise ValueError("预览类型或手机编号无效")
         batch = self._load(batch_id)
         row = next((r for r in batch["rows"] if r["slot"] == slot), None)
         if batch["mode"] == "cleanup" or row is None:
             raise ValueError("这台手机不在发布批次中")
-        if not row.get(f"has_{kind}_preview"):
+        return self._evidence_path(batch_id, row, kind)
+
+    def _evidence_path(self, batch_id, row, kind):
+        slot = row.get("slot")
+        if slot not in ("01", "02") or not re.fullmatch(r"[0-9a-f]{32}", batch_id):
             return None
-        path = self._path(batch_id).with_name(f"{batch_id}-slot{slot}-{kind}.jpg")
+        name = f"{batch_id}-slot{slot}-{kind}.jpg"
+        if kind in ("account", "work"):
+            names = (row.get("manual_review") or {}).get("evidence", [])
+            name = next((n for n in names if re.fullmatch(fr"{batch_id}-slot{slot}-[0-9a-f]{{32}}-{kind}\.jpg", n)), None)
+            if not name:
+                return None
+        elif kind != "verification" and not row.get(f"has_{kind}_preview"):
+            return None
+        path = self._path(batch_id).with_name(name)
         return path if path.is_file() and not path.is_symlink() and path.resolve().parent == self.root.resolve() / "batches" else None
 
     def cleanup_state(self):
@@ -472,7 +497,19 @@ class DouyinPublish(PublicationReview):
                 self._finish(batch, "上次运行中断，请核对手机上的结果", status="interrupted")
                 self._save(batch)
 
-    def begin(self, slots, mode="prepare"):
+    def begin_selected(self, slot, selection, public=False):
+        if not isinstance(selection, str) or not selection or type(public) is not bool:
+            raise ValueError("请选择一条分发记录")
+        return self.begin([slot], selection=selection, public=public)
+
+    def _selected_receipt(self, slot, selection, history):
+        choices = self._transfers(history, self.distribution.bindings())
+        for choice in choices:
+            if choice["slot"] == slot and choice.get("selection") == selection:
+                return choice["receipt"]
+        raise ValueError("分发记录、发布计划或手机绑定已变化，请刷新后重新选片")
+
+    def begin(self, slots, mode="prepare", *, selection=None, public=False):
         if mode != "prepare":
             raise ValueError("发布前请先运行预检查")
         bound = self.distribution.bindings()
@@ -498,7 +535,18 @@ class DouyinPublish(PublicationReview):
                 for row in rows:
                     if row["uid"] not in online:
                         row.update(status="blocked", detail=unavailable, updated=time.time())
-                self._set_distribution_targets(rows, self._latest_distributions(), verify_pending=True)
+                receipts = self._latest_distributions()
+                if selection:
+                    slot = slots[0]
+                    rows[0].update(selection=selection, head_id=receipts.get(slot, {}).get("id"))
+                    receipt = self._selected_receipt(slot, selection, self.distribution._history())
+                    receipts = {slot: receipt}
+                self._set_distribution_targets(rows, receipts, verify_pending=True)
+                if public and rows[0]["status"] == "running":
+                    plan = rows[0].get("publish_plan") or {}
+                    if plan.get("publish_mode") != "draft":
+                        raise ValueError("仅草稿计划可在此改为公开")
+                    rows[0]["publish_plan"] = validate_plan(dict(plan, publish_mode="public"))
                 batch = {"id": uuid.uuid4().hex, "mode": mode, "status": "running", "created": time.time(),
                          "slots": [row["slot"] for row in rows], "rows": rows}
                 self._save(batch)
@@ -508,6 +556,9 @@ class DouyinPublish(PublicationReview):
                         self._preflight_screen(row, (device["serial"], device.get("connectTime")))
                         if row["status"] == "running" and row.get("target"):
                             self._preverify(row)
+                        if selection and row["status"] == "running" and not row.get("usb_preverified"):
+                            reason = row["detail"].split("。", 1)[-1] if "预核验未命中" in row["detail"] else ""
+                            row.update(status="blocked", detail="所选成片未通过 USB 核验，请检查手机原片和本地文件后重试。" + reason)
                         if row.get("usb_preverified"):
                             row["step"] = "usb_verified"
                         self._save(batch)
@@ -523,9 +574,9 @@ class DouyinPublish(PublicationReview):
                 self._release()
                 raise
 
-    def _latest_distributions(self):
+    def _latest_distributions(self, batches=None):
         receipts = {}
-        for batch in self.distribution.batches():  # Newest first; verification receipts are not assignments.
+        for batch in (self.distribution.batches() if batches is None else batches):  # Newest first; verification receipts are not assignments.
             if batch["action"] == "分发":
                 for item in batch["rows"]:
                     receipts.setdefault(item["slot"], batch)
@@ -547,7 +598,7 @@ class DouyinPublish(PublicationReview):
                 continue
             assignments = [item for item in receipt["rows"] if item["slot"] == row["slot"]]
             if len(assignments) != 1:
-                row.update(status="blocked", target_status="multi", detail="本机分发了多条成片，请单独分发要发布的那条", updated=time.time())
+                row.update(status="blocked", target_status="multi", detail="本机分发了多条成片，请在发布中心点选一条预检", updated=time.time())
                 continue
             job_id = assignments[0]["job_id"]
             job = jobs.get(job_id)
@@ -573,6 +624,8 @@ class DouyinPublish(PublicationReview):
                 except ValueError as exc:
                     row.update(status="blocked", detail=str(exc), updated=time.time())
                     continue
+            row.update(scene_sheet_id=job.get("qc_scene_sheet_id") or job.get("scene_sheet_id"),
+                       sheet_revision=job.get("sheet_revision"))
             row.update(source=source, video=filename, target={"job_id": job_id, "source": source,
                        "filename": filename, "media_sha256": digest,
                        "source_sha256": job.get("source_sha256") or history.source_for(digest)})
@@ -601,7 +654,7 @@ class DouyinPublish(PublicationReview):
                     return True
             return False
 
-    def confirm(self, batch_id, delete_after=False):
+    def confirm(self, batch_id, delete_after=False, warning_token=None):
         if type(delete_after) is not bool:
             raise ValueError("删除原片选项必须是布尔值")
         if delete_after:
@@ -631,6 +684,11 @@ class DouyinPublish(PublicationReview):
                         continue
                     if "distribution_batch_id" in row or "distribution_batch_id" in batch:
                         recorded = row.get("distribution_batch_id", batch.get("distribution_batch_id"))
+                        if row.get("selection"):
+                            receipt = self._selected_receipt(row["slot"], row["selection"], history)
+                            if receipt["id"] != recorded or row.get("media_sha256") != row["target"]["media_sha256"]:
+                                raise ValueError("所选成片已变化，请重新预检")
+                            recorded = row["head_id"]
                         if recorded != receipts.get(row["slot"], {}).get("id"):
                             raise ValueError(f'{row["slot"]} 号手机分发清单已更新，请重新检查待发成片')
                     validate_plan(row.get("publish_plan", {}))
@@ -643,6 +701,9 @@ class DouyinPublish(PublicationReview):
                 if not ready:
                     self._save(batch)
                     raise ValueError("本批次没有通过预检查的手机")
+                _, expected = warnings(batch, history)
+                if expected != warning_token:
+                    raise ValueError("请刷新并核对内容相似提醒，再确认发布")
                 for row in ready:
                     if _screen_asleep(self._phone_image(row, self._target(row))):
                         row.update(detail=UNLOCK_MESSAGE)
@@ -1240,7 +1301,7 @@ class DouyinPublish(PublicationReview):
         job = self.distribution.jobs()[target["job_id"]]
         path = Path(job.get("path") or "")
         if not path.is_file() or file_digest(path) != file["media_sha256"]:
-            raise ValueError("最近分发的本地成片已移动或修改，无法核对手机图库中的同一条视频")
+            raise ValueError("所选分发的本地成片已移动或修改，无法核对手机图库中的同一条视频")
         duration, images = self._media_previews(path, file["filename"], settings())
         if not images:
             raise ValueError("无法生成本次分发成片的参考图，请重新核对成片")
@@ -1356,9 +1417,18 @@ class DouyinPublish(PublicationReview):
                     raise ValueError("提交结果与已确认发布方式不符")
                 if not detail.strip():
                     raise ValueError("请记录抖音显示的实际结果")
-                self._observation(slot, observation_id, self._target(row))
+                observation = self._observation(slot, observation_id, self._target(row))
             else:
                 raise ValueError("无效的发布状态")
+            if status in {"armed", "published", "reviewing", "draft_saved", "scheduled"}:
+                kind = "armed" if status == "armed" else "result"
+                image = observation["image"].copy()
+                image.thumbnail((720, 1280))
+                try:
+                    image.convert("RGB").save(self._path(batch_id).with_name(f"{batch_id}-slot{slot}-{kind}.jpg"), "JPEG", quality=90)
+                    row[f"has_{kind}_preview"] = True
+                except OSError:
+                    row[f"has_{kind}_preview"] = False
             self._observations.pop(slot, None)
             row.update(status=status, detail=detail.strip(), updated=time.time())
             if status in ("ready", "armed"):

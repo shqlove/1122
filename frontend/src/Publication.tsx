@@ -30,6 +30,7 @@ export function PublicationDestination({ publication, details = false }: { publi
         {{published: "已发布", scheduled: "已定时", pending: "发布待核验", draft_saved: "已存草稿"}[publication.status]}
       </Badge>
       {publication.slot && <span>{publication.slot} 号 iPhone</span>}
+      {!details && !!publication.published_at && <time>{new Date(publication.published_at*1000).toLocaleDateString("zh-CN")}</time>}
       {publication.account && <span className="min-w-0 break-all">抖音账号 {publication.account}</span>}
     </div>
     {details && <div className="muted flex flex-wrap gap-x-3 gap-y-1 text-xs">

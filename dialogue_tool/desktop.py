@@ -452,6 +452,15 @@ class DesktopAPI(WorkbenchMixin):
         library = {item['id']: item for item in self.workbench_library()['items']}
         return self._phone_distribution().queue_dispatch(slots, library, expected_heads)
 
+    def douyin_publication_center(self):
+        return self._douyin.publication_center()
+
+    def douyin_manual_publication(self, spec):
+        return self._douyin.manual_publication(spec)
+
+    def douyin_prepare_selected(self, slot, selection, public=False):
+        return self._start_douyin(self._douyin.begin_selected, slot, selection, public)
+
     def douyin_publish_state(self):
         return self._douyin.state()
 
@@ -497,8 +506,8 @@ class DesktopAPI(WorkbenchMixin):
     def douyin_review_confirm(self, batch_id, slot, revision, token, confirmed):
         return self._douyin.review_confirm(batch_id, slot, revision, token, confirmed)
 
-    def douyin_publish_confirm(self, batch_id, delete_after=False):
-        return self._start_douyin(self._douyin.confirm, batch_id, delete_after)
+    def douyin_publish_confirm(self, batch_id, delete_after=False, warning_token=None):
+        return self._start_douyin(self._douyin.confirm, batch_id, delete_after, warning_token)
 
     def douyin_cleanup_state(self):
         return self._douyin.cleanup_state()

@@ -145,7 +145,7 @@ export function PhoneDistribution({ items, history, goPublish }: { items: Distri
         {!distributable.length && <small className="muted">没有可分发的成片</small>}
       </section>
       {!!crowded.length && <p className="notice error" role="alert">
-        {crowded.map(p => p.slot + " 号").join("、")} iPhone 已选多条成片。「技能大全 → 抖音发布」每次每台手机仅支持 1 条待发视频，单台一次分发多条会导致自动发布阻塞。建议每台每次仅发 1 条，发完再发下一条。
+        {crowded.map(p => p.slot + " 号").join("、")} iPhone 已选多条成片。分发后请到「发布中心 → 已传待发布」逐条选择预检，每次每台手机确认 1 条。
       </p>}
       <div className="row wrap"><Button disabled={!plansReady || !state || busy || !copies || !!unassigned.length} onClick={() => run(() => api("phone_distribution_start", assignments, Object.fromEntries(distributable.map(i => [i.id, plans[i.id]]))))}>
         {busy ? "正在处理…" : `确认分发 · ${copies} 份至 ${Object.keys(assignments).length} 台手机`}</Button>

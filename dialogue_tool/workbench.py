@@ -375,7 +375,9 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin, PostSupport):
         manifests = [manifest for _, manifest in self._post_manifests()]
         lineages = {job['outputSha256']: job.get('sourceSha256') or job.get('source_sha256') for manifest in manifests
                     for job in manifest.get('jobs', []) if job.get('outputSha256')}
+        from .publication_center import library_stages
         publications = PublicationHistory(self._service.projects.root, lineages=lineages)
+        stages = library_stages(self._service.projects.root, publications)
         for manifest in manifests:
             for job in manifest.get('jobs', []):
                 linkage = job.get('workbench', {})
@@ -423,6 +425,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin, PostSupport):
                               'height': job.get('media', {}).get('height') or parent.get('height'),
                               'resolution': parent.get('resolution'),
                               'source_sha256': source_sha, 'output_sha256': job.get('outputSha256'),
+                              'stages': stages.get(job.get('outputSha256'), []) if stages is not None else None,
                               'publication': publications.find(job.get('outputSha256'), source_sha, include_drafts=True),
                               'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'), **diagnostics(job),
                               'path': job.get('output'), 'available': bool(job.get('output') and Path(job['output']).is_file()),
@@ -624,7 +627,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin, PostSupport):
             raise ValueError('素材记录已变化，请刷新')
         return item
 
-    def workbench_media(self, item_id):
+    def workbench_media(self, item_id, expected_digest=None):
         item = self._library_item(item_id)
         if not item.get('available'):
             raise ValueError('视频尚未下载，或本地文件已移动')
@@ -632,6 +635,11 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin, PostSupport):
         if not hasattr(self, '_media_server'):
             self._media_server = MediaServer()
         path = item.get('preview_path') or item['path']
+        if expected_digest:
+            from .projects import file_digest
+            if item.get('output_sha256') != expected_digest or file_digest(Path(item['path'])) != expected_digest:
+                raise ValueError('本地文件与发布记录不一致，请核对成片')
+            path = item['path']
         return {'url': self._media_server.register(path), 'path': item['path']}
 
     def workbench_reveal(self, item_id, prefer_preview=False):

@@ -3,12 +3,13 @@ import { Button } from "@/components/ui/button";
 import { api } from "./lib/api";
 import { PublishPlanEditor, type PublishPlan } from "./PublishPlanEditor";
 
-type Phone = {slot:string; has_target:boolean; published_count:number; ready_sha256?:string};
+type Phone = {uploaded?:string[]; draft_count?:number; pending_count?:number; slot:string; has_target:boolean; published_count:number; ready_sha256?:string};
 type Entry = {id: string; sha256?: string; media_id: string; file: string; publish_plan: PublishPlan};
 type Queue = {slots: Record<string, Entry[]>; notices: string[]};
 const slots = ["01", "02"];
 
-export function PublishQueue({connected, disabled, onBusy, onDispatch, phones, occupied}: {
+export function PublishQueue({connected, disabled, onBusy, onDispatch, phones, occupied, openCenter}: {
+  openCenter: (slot:string,status:string)=>void;
   phones: Phone[]; occupied: string[];
   connected: boolean; disabled: boolean; onBusy: (busy: boolean) => void; onDispatch: () => Promise<void>
 }) {
@@ -53,17 +54,20 @@ export function PublishQueue({connected, disabled, onBusy, onDispatch, phones, o
       {slots.map(s => {
         const phone = phones.find(p => p.slot === s);
         const entries = queue?.slots[s];
-        const overlap = phone?.ready_sha256 && entries?.some(e => e.sha256 === phone.ready_sha256);
+        const uploaded = phone?.uploaded ?? (phone?.ready_sha256 ? [phone.ready_sha256] : []);
+        const overlap = entries?.some(e => e.sha256 && uploaded.includes(e.sha256));
         return <div role="group" aria-label={s+" 号发布统计"} className="phone-stages-row" key={s}>
           <strong>{s} 号</strong>
           <label title="勾选这台手机，参与下一批队首分发">
             <input type="checkbox" aria-label={s+" 号队首参与分发"}
               checked={selected.includes(s)} disabled={disabled || !entries?.length || occupied.includes(s)}
               onChange={e => setExcluded(current => e.target.checked ? current.filter(n => n!==s) : [...current,s])}/>
-            待分发 {entries?.length ?? "—"} 条
           </label>
-          <span className={phone?.has_target ? "is-ready" : ""}>已传待发布 {phone ? Number(phone.has_target) : "—"} 条</span>
-          <span>已发布 {phone?.published_count ?? "—"} 条</span>
+          <button onClick={()=>openCenter(s,"queued")}>待分发 {entries?.length ?? "—"} 条</button>
+          <button className={uploaded.length ? "is-ready" : ""} onClick={()=>openCenter(s,"uploaded")}>已传待发布 {phone ? phone.uploaded?.length ?? Number(phone.has_target) : "—"} 条</button>
+          <button onClick={()=>openCenter(s,"draft_saved")}>已存草稿 {phone?.draft_count ?? "—"} 条</button>
+          <button onClick={()=>openCenter(s,"pending")}>发布待核验 {phone?.pending_count ?? "—"} 条</button>
+          <button onClick={()=>openCenter(s,"published")}>已发布 {phone?.published_count ?? "—"} 条</button>
           {overlap && <small>当前已传成片也在本机队列中</small>}
         </div>;
       })}

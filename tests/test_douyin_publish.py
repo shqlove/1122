@@ -811,6 +811,8 @@ def test_publish_never_deletes_and_only_verified_results_are_candidates(session,
         publisher.end(batch_id)
     row = publisher.state()["batch"]["rows"][0]
     assert row["status"] == result
+    assert {"armed", "result"} <= set(publisher.publication_center()["rows"][0]["evidence"])
+    assert publisher.preview_path(batch_id, SLOT, "result").is_file()
     assert row["cleanup_status"] == "retained"
     state = publisher.cleanup_state()
     assert state["batch"] is None
@@ -1613,3 +1615,145 @@ def test_profile_plus_recheck_stops_on_changed_screen_or_publish_page(session, m
         assert not fake.taps
     finally:
         api.end(batch)
+
+
+def _two_transfers(publisher):
+    job = dict(slot=SLOT, uid="stable-01", phase="done", remote="/DCIM/" + VIDEO,
+               sha256=MEDIA["media_sha256"], file="chosen.mp4", publish_plan={"title": "指定作品"})
+    save_json(publisher.distribution.queue, {"first": job, "second": dict(job, sha256="11"*32, file="other.mp4")})
+    _distribution_receipt(publisher, "previous", 1, (SLOT, "first"))
+    _distribution_receipt(publisher, "current", 2, (SLOT, "second"))
+    rows = publisher.publication_center()["rows"]
+    assert [r["file"] for r in rows] == ["other.mp4", "chosen.mp4"]
+    return rows[-1]["selection"]
+
+
+def test_center_read_only_counts_and_pending_exclusion(session):
+    publisher, fake = session
+    _two_transfers(publisher)
+    path = publisher.distribution.root / "publish-queue.json"
+    save_json(path, {"01": [dict(id="x", file="first.mp4", sha256=MEDIA["media_sha256"])]})
+    original = path.read_bytes()
+    _seed_other_publication(publisher, "draft_saved")
+    rows = publisher.publication_center()["rows"]
+    draft = next(r for r in rows if r["status"] == "draft_saved")
+    assert set(draft["overlap"]) == {"queued", "uploaded"}
+    assert publisher.state()["phones"][0]["draft_count"] == 1
+    for status in ("submission_unknown", "published"):
+        _seed_other_publication(publisher, status)
+        assert publisher.state()["phones"][0]["uploaded"] == ["11"*32]
+        assert not publisher.publication_center()["rows"][0]["original_binding"]
+    assert path.read_bytes() == original and not fake.taps
+
+
+def test_selected_requires_original_phone_receipt_and_usb(session):
+    publisher, fake = session
+    token = _two_transfers(publisher)
+    with pytest.raises(ValueError, match="绑定"):
+        publisher.begin_selected("02", token)
+    result = publisher.begin_selected(SLOT, token)
+    assert result["rows"][0]["status"] == "blocked" and "USB" in result["rows"][0]["detail"]
+    jobs = publisher.distribution.jobs()
+    jobs["first"]["publish_plan"]["title"] = "已修改"
+    save_json(publisher.distribution.queue, jobs)
+    with pytest.raises(ValueError, match="计划"):
+        publisher.begin_selected(SLOT, token)
+    assert not fake.taps
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_selected_confirms_older_receipt_only_if_head_unchanged(session, monkeypatch, stale):
+    publisher, fake = session
+    token = _two_transfers(publisher)
+    monkeypatch.setattr(publisher, "_assigned_candidate", lambda row: (dict(MEDIA), [{}, {}]))
+    batch = publisher.begin_selected(SLOT, token)
+    row = batch["rows"][0]
+    assert row["usb_preverified"] and row["target"]["job_id"] == "first"
+    assert row["distribution_batch_id"] == "previous" and row["publish_plan"]["title"] == "指定作品"
+    _record(publisher, batch["id"], "ready")
+    publisher.end(batch["id"])
+    if stale:
+        _distribution_receipt(publisher, "changed", 3, (SLOT, "second"))
+        with pytest.raises(ValueError, match="清单已更新"):
+            publisher.confirm(batch["id"])
+    else:
+        assert publisher.confirm(batch["id"])["mode"] == "publish"
+        publisher.end(batch["id"])
+    assert not fake.taps
+
+
+def test_manual_history_bound_to_file_never_becomes_cleanup_or_latest(session, tmp_path):
+    publisher, fake = session
+    path = tmp_path / "手动.mp4"
+    path.write_bytes(b"example")
+    digest = publishing.file_digest(path)
+    publisher._library = lambda: {"items": [dict(id="v", kind="post", path=str(path), output_sha256=digest,
+                                                 source_sha256="cd"*32)]}
+    spec = dict(slot="02", title="已核对作品", time=1000, account="抖音账号", media_id="v", digest=digest)
+    with pytest.raises(ValueError, match="核对原账号"):
+        publisher.manual_publication(spec)
+    spec["confirmed"] = True
+    publisher.manual_publication(spec)
+    assert publisher._latest() is None and publisher.cleanup_state()["eligible_count"] == 0
+    assert publisher.distribution._history().find("aa"*32, "cd"*32)["status"] == "published"
+    with pytest.raises(ValueError, match="已有这条"):
+        publisher.manual_publication(spec)
+    _seed_other_publication(publisher, "submission_unknown", digest=digest)
+    with pytest.raises(ValueError, match="已有这条"):
+        publisher.manual_publication(spec)
+    assert not fake.taps
+
+
+def test_similar_content_requires_current_acknowledgement(session):
+    publisher, fake = session
+    publisher.manual_publication(dict(slot="02", title="作品一", time=1000, account="其他账号",
+                                       link="https://www.douyin.com/video/1234", confirmed=True, caption="相似，文案！"))
+    key = _prepare(publisher)
+    batch = publisher._load(key)
+    batch["rows"][0]["publish_plan"] = {"caption": "相似文案"}
+    publisher._save(batch)
+    state = publisher.state()["batch"]
+    assert "跨账号文案相同" in state["warnings"][0]["reasons"]
+    for token in (None, "old"):
+        with pytest.raises(ValueError, match="相似"):
+            publisher.confirm(key, warning_token=token)
+    assert publisher.confirm(key, warning_token=state["warning_token"])["mode"] == "publish"
+    publisher.end(key)
+    assert not fake.taps
+
+
+def test_center_never_fills_old_titles_and_only_compares_verified_captions(session, tmp_path):
+    publisher, _ = session
+    _two_transfers(publisher)
+    _seed_other_publication(publisher, "published", digest="bb"*32)
+    shared = "如果没有天赋，那就不断的重复。如果不是天才，那就一步步的来。"
+    jobs = []
+    for i, digest in enumerate(("bb"*32, MEDIA["media_sha256"])):
+        path = tmp_path / f"{i}.srt"
+        path.write_text("1\n00:00:01,000 --> 00:00:06,000\n" + shared +
+                        ("完全不同的后半段" if i else "字幕记载了另一种结局"), encoding="utf-8-sig")
+        jobs.append(dict(outputSha256=digest, scene_sheet_id="original-sheet",
+                         captions=dict(path=str(path), sha256=publishing.file_digest(path))))
+    save_json(tmp_path / "post/batches/v/manifest.json", dict(jobs=jobs))
+    rows = publisher.publication_center()["rows"]
+    old = next(r for r in rows if r["status"] == "published")
+    assert not old["title"] and old["excerpt"].startswith(shared)
+    chosen = next(r for r in rows if r["digest"] == MEDIA["media_sha256"])
+    assert set(chosen["warnings"][0]["reasons"]) == {"同一制作单的其他版本", "字幕开头相同"}
+    path.write_text("changed", encoding="utf-8")
+    chosen = next(r for r in publisher.publication_center()["rows"] if r["digest"] == MEDIA["media_sha256"])
+    assert chosen["warnings"][0]["reasons"] == ["同一制作单的其他版本"]
+
+
+def test_draft_public_preflight_keeps_original_receipt_and_waits_for_user(session, monkeypatch):
+    publisher, fake = session
+    _two_transfers(publisher)
+    jobs = publisher.distribution.jobs()
+    jobs["first"]["publish_plan"].update(publish_mode="draft")
+    save_json(publisher.distribution.queue, jobs)
+    token = publisher.publication_center()["rows"][-1]["selection"]
+    monkeypatch.setattr(publisher, "_assigned_candidate", lambda row: (dict(MEDIA), [{}, {}]))
+    result = publisher.begin_selected(SLOT, token, True)
+    assert result["mode"] == "prepare" and result["rows"][0]["publish_plan"]["publish_mode"] == "public"
+    assert publisher.distribution.jobs() == jobs and not fake.taps
+    publisher.end(result["id"])

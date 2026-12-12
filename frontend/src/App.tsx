@@ -48,6 +48,7 @@ import { VideoStudio, selectVideoSource, selectVideoSources, resumeVideoBatch, e
 import { MyTasks } from "./MyTasks";
 import { PhoneDistribution, type DistributionMedia } from "./PhoneDistribution";
 import { committed, PublicationDestination } from "./Publication";
+import { PublicationCenter } from "./PublicationCenter";
 import { DouyinPublish } from "./DouyinPublish";
 import { PublishedCleanup } from "./PublishedCleanup";
 import { VideoProgress } from "./VideoProgress";
@@ -95,6 +96,7 @@ const mainPages = [
   ["raw", "原片库", Film],
   ["post", "后期制作", AudioLines],
   ["library", "成片库", Library],
+  ["center", "发布中心", Send],
   ["skills", "技能大全", Wrench],
 ] as const;
 const legacyPages = [
@@ -245,6 +247,8 @@ export default function App() {
     [lib, setLib] = useState<any>({ items: [], projects: [], runs: [] }),
     [agent, setAgent] = useState<any>({ messages: [] }),
     [page, setPage] = useState("scenes"),
+    [centerFilter, setCenterFilter] = useState({slot:"", status:"published"}),
+    [report, setReport] = useState(""),
     [panel, setPanel] = useState(false),
     [notice, setNotice] = useState(""),
     [working, setWorking] = useState(false),
@@ -354,7 +358,8 @@ export default function App() {
   }
   async function play(item: any) {
     await act(async () => {
-      const r = await api("workbench_media", item.id);
+      const r = item.publicationDigest ? await api("workbench_media", item.id, item.publicationDigest)
+        : await api("workbench_media", item.id);
       setMedia({ ...item, ...r });
     });
   }
@@ -369,6 +374,8 @@ export default function App() {
   };
   const value = {
     history, toggleHistory, legacyNav, toggleLegacyNav,
+    openCenter: (slot:string, status:string) => {setCenterFilter({slot,status}); setPage("center");},
+    report,
     state,
     p,
     lib,
@@ -413,6 +420,8 @@ export default function App() {
       <button key={id} data-page={id} className={page === id ? "nav-item active" : "nav-item"}
         onClick={() => {
           if (id === "raw") return openRaw();
+          if (id === "center") setCenterFilter({slot:"",status:"published"});
+          if (id === "skills") setReport("");
           if (id === "overview") {
             setOverview((v:any) => ({...v, tab:"groups", filter:"all",
               project:lib.projects.some((p:any)=>p.id===v.project) ? v.project : "all"}));
@@ -499,6 +508,7 @@ export default function App() {
                     ? "WORKSPACE SETTINGS"
                     : page === "overview" ? "ALL PROJECTS / 素材总览"
                     : page === "raw" ? "ORIGINAL VIDEOS / 原片库"
+                    : page === "center" ? "PUBLISHING / 抖音"
                     : page === "tasks" ? "TASK HISTORY / 全部提交"
                     : `WORKFLOW / ${{projects:'01',groups:'02',generate:'03',post:'04',library:'05'}[page]}`}
                 </div>}
@@ -516,6 +526,7 @@ export default function App() {
                       tasks: "每一次提交都有记录，随时查看进度、提示词与生成视频。",
                       post: "为原片添加字幕、空间效果和背景音乐。",
                       library: "所有交付版本，在这里预览、核对和验收。",
+                      center: "查看本机记录、核验发布结果，或从已传作品中选一条预检。",
                       skills: "运行已接入工作台的技能，查看每次执行结果。",
                       settings: "管理万相连接、后期流程与本机运行环境。",
                     }[page]
@@ -559,6 +570,9 @@ export default function App() {
                 <Post />
               ) : page === "library" ? (
                 <LibraryPage />
+              ) : page === "center" ? (
+                ready && <PublicationCenter initial={centerFilter} items={lib.items} Poster={Poster} play={play}
+                  reloadLibrary={()=>refresh(true)} onPrepared={id=>{setReport(id);setPage("skills");}}/>
               ) : page === "skills" ? (
                 <SkillsPage connected={ready} />
               ) : (
@@ -1943,6 +1957,10 @@ function MediaGrid({ items, picked = [], setPicked, final = false, onDetails, on
             {!v.available && <small className="muted">本地暂无可播放文件</small>}
             {final && v.path && <small className="block break-all" title={v.path}>{v.path.split(/[\\/]/).pop()}</small>}
             {final && v.publication && <PublicationDestination publication={v.publication} />}
+            {final && v.stages?.map((stage:any) => <small key={stage.slot+stage.status} className="muted">
+              {stage.slot} 号 · {stage.status==="queued"?"待分发":"已传待发布"} {stage.time ? new Date(stage.time*1000).toLocaleDateString("zh-CN") : ""}
+            </small>)}
+            {final && !v.publication && v.stages?.length===0 && <small className="muted">尚未分发</small>}
             {raw && <div className="row wrap"><Badge variant="secondary">{v.qc_status==="approved"?"质检已通过":v.qc_status==="needs_work"?"质检需处理":"待质检"}</Badge>
               <Badge variant="outline">{triageNames[v.ai_triage] || "待 AI 预审"}</Badge></div>}
             <small>
@@ -2410,7 +2428,8 @@ function BatchMediaActions({ids,clear,trash=false,final=false}:any) {
 function SkillsPage({ connected }: { connected: boolean }) {
   const [publishing, setPublishing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
-  return <DouyinPublish connected={connected} peerBusy={cleaning} onOwnBusy={setPublishing}>
+  const {openCenter,report} = useApp();
+  return <DouyinPublish openCenter={openCenter} report={report} connected={connected} peerBusy={cleaning} onOwnBusy={setPublishing}>
     <PublishedCleanup connected={connected} peerBusy={publishing} onOwnBusy={setCleaning} />
   </DouyinPublish>;
 }
