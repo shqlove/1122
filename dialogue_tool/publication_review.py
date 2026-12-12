@@ -8,8 +8,6 @@ import time
 import uuid
 from contextlib import contextmanager
 
-from .phone_distribution import usb_screenshot
-
 
 def _revision(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
@@ -57,11 +55,8 @@ class PublicationReview:
             proof = self._review_proofs.get(slot)
             if previous is not None:
                 self._verify_proof(proof, batch_id, revision, target, previous, 1)
-            try:
-                image = usb_screenshot(row["uid"])
-            except Exception:
-                image = self._capture(target[0])
-            if min(image.size) < 100 or _screen_asleep(image) or self._target(row) != target:
+            image = self._phone_image(row, target)
+            if min(image.size) < 100 or _screen_asleep(image):
                 raise ValueError("画面不可用或设备已重连，请解锁并重新核对")
             image.thumbnail((640, 1160))
             buf = io.BytesIO()

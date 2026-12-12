@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageChops, ImageFilter
 
-from .phone_distribution import PhoneDistribution, devices, request
+from .phone_distribution import PhoneDistribution, devices, request, usb_screenshot
 from .project_run import AnalysisBusy, analysis_lock, analysis_running
 from .projects import file_digest
 from .providers import ProviderError, run
@@ -350,9 +350,12 @@ class DouyinPublish(PublicationReview):
                     if remaining <= 0:
                         raise ValueError("效卫设备查询超时，请重测投屏")
                     with self.distribution.occupy([slot], "投屏检测"):
-                        image = self._capture(online[uid]["serial"], timeout=remaining)
+                        target = (online[uid]["serial"], online[uid].get("connectTime"))
+                        image = self._phone_image({"slot": slot, "uid": uid}, target, timeout=remaining)
+                    result["source"] = image.info["capture_source"]
                     ok = min(image.size) >= 32 and not _screen_asleep(image)
-                    result.update(ok=ok, width=image.width, height=image.height, message="截图正常" if ok else "截图过小或近似纯色，请检查解锁状态")
+                    result.update(ok=ok, width=image.width, height=image.height, message=("USB 截图正常" if result["source"] == "usb" else "效卫备用截图正常")
+                                  if ok else "截图过小或近似纯色，请检查解锁状态")
                     image.thumbnail((160, 280))
                     buf = io.BytesIO()
                     image.save(buf, "JPEG")
@@ -461,7 +464,8 @@ class DouyinPublish(PublicationReview):
                 self._save(batch)
                 for row in rows:
                     if row["status"] == "running":
-                        self._preflight_screen(row, online[row["uid"]]["serial"])
+                        device = online[row["uid"]]
+                        self._preflight_screen(row, (device["serial"], device.get("connectTime")))
                         if row["status"] == "running" and row.get("target"):
                             self._preverify(row)
                         if row.get("usb_preverified"):
@@ -600,7 +604,7 @@ class DouyinPublish(PublicationReview):
                     self._save(batch)
                     raise ValueError("本批次没有通过预检查的手机")
                 for row in ready:
-                    if _screen_asleep(self._capture(self._target(row)[0])):
+                    if _screen_asleep(self._phone_image(row, self._target(row))):
                         row.update(detail=UNLOCK_MESSAGE)
                         self._save(batch)
                         raise ValueError(f'{row["slot"]} 号：{UNLOCK_MESSAGE}')
@@ -643,14 +647,58 @@ class DouyinPublish(PublicationReview):
             finally:
                 self._release()
 
-    def _target(self, row):
+    def _target(self, row, **options):
         uid = row["uid"]
         if self.distribution.bindings().get(row["slot"]) != uid:
             raise ValueError("这台手机的绑定已变化，请重新检查")
-        target = devices().get(uid)
+        target = devices(**options).get(uid)
         if not target:
             raise ValueError("手机离线，请重新连接并解锁")
         return (target["serial"], target.get("connectTime"))
+
+    def _phone_image(self, row, target, *, timeout=None):
+        """USB first. A failed read can fall back once, never replay a phone action."""
+        deadline = time.monotonic() + timeout if timeout is not None else None
+
+        def remaining():
+            if deadline is None:
+                return None
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise ValueError("截图检测超时，请重测")
+            return budget
+
+        def check_target():
+            options = {"timeout": remaining()} if deadline is not None else {}
+            try:
+                current = self._target(row, **options)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError("截图期间无法复核效卫设备连接，请刷新设备") from exc
+            if current != target:
+                raise ValueError("截图期间手机连接已变化，请重新核对")
+
+        if self.distribution.bindings().get(row["slot"]) != row["uid"]:
+            raise ValueError("这台手机的绑定已变化，请重新检查")
+        try:
+            image = usb_screenshot(row["uid"], timeout=min(3, remaining() or 3))
+            if min(image.size) < 32:
+                raise ValueError("USB 截图尺寸过小")
+        except Exception as usb_error:
+            check_target()
+            try:
+                image = self._capture(target[0], timeout=remaining())
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"USB 截图失败（{type(usb_error).__name__}），效卫备用截图失败。{exc}") from exc
+            source = "xiaowei"
+        else:
+            source = "usb"
+            if timeout is None:
+                image.thumbnail((640, 1160))
+        check_target()
+        image.info["capture_source"] = source
+        return image
 
     def _capture(self, serial, *, timeout=None):
         # Inherit the workspace ACL. The separately running Xiaowei process
@@ -693,9 +741,10 @@ class DouyinPublish(PublicationReview):
             except OSError:
                 pass
 
-    def _preflight_screen(self, row, serial):
+    def _preflight_screen(self, row, target):
         try:
-            image = self._capture(serial)
+            image = self._phone_image(row, target)
+            row["capture_source"] = image.info["capture_source"]
             if min(image.size) < 32 or all(high - low <= 2 for low, high in image.getextrema()):
                 raise ValueError("画面异常：截图尺寸过小或接近纯色，请检查手机解锁状态和投屏画面")
         except (ValueError, OSError) as exc:
@@ -717,7 +766,7 @@ class DouyinPublish(PublicationReview):
                 raise ValueError("该设备本阶段已结束")
             self._observations.pop(slot, None)
             target = self._target(row)
-            image = self._capture(target[0])
+            image = self._phone_image(row, target)
             identifier = uuid.uuid4().hex
             if batch["mode"] == "publish" and row["status"] == "ready" and _screen_asleep(image):
                 row.update(awaiting_unlock=True, detail=UNLOCK_MESSAGE, step="ready")
@@ -727,7 +776,7 @@ class DouyinPublish(PublicationReview):
                                         "screen": _screen_regions(image), "image": image}
             out = io.BytesIO()
             image.save(out, "JPEG", quality=88)
-            return {"observation_id": identifier, "images": [{
+            return {"observation_id": identifier, "capture_source": image.info["capture_source"], "images": [{
                 "image_url": "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode(),
                 "width": image.width, "height": image.height,
             }]}
@@ -782,7 +831,7 @@ class DouyinPublish(PublicationReview):
                 x, y = self._coordinates(x, y)
                 if not (0 <= x <= 45 and 85 <= y <= 100):
                     raise ValueError("请定位主发布页左下角的分享入口")
-                latest = self._capture(target[0])
+                latest = self._phone_image(row, target)
                 regions = ("cover", "settings", "actions", "draft_action")
                 if (_red_fraction(latest, x, y) >= .10
                         or not _matches_screen(row["armed_screen"], observation["screen"], regions)
@@ -804,7 +853,7 @@ class DouyinPublish(PublicationReview):
                     if x >= 68 and (y <= 16 or y >= 80):
                         raise ValueError("清理只处理单个核对过的原片，不能进入多选或直接点击垃圾桶")
                     if 38 <= x <= 62 and 65 <= y <= 95:
-                        latest = self._capture(target[0])
+                        latest = self._phone_image(row, target)
                         if (_red_fraction(latest, x, y) >= .02
                                 or _red_fraction(observation["image"], x, y) >= .02):
                             raise ValueError("不得通过普通触控确认删除，请先核对单条原片")
@@ -821,7 +870,7 @@ class DouyinPublish(PublicationReview):
                         raise ValueError("删除确认已发出，请在系统说明或返回图库后核验")
                     if row.get(action) or tuple(row["cleanup_target"]) != target:
                         raise ValueError("请核对已显示的删除结果，切勿重复操作")
-                    latest = self._capture(target[0])
+                    latest = self._phone_image(row, target)
                     latest_screen = _screen_regions(latest)
                     if (_red_fraction(latest, x, y) >= .02
                             or _matches_screen(row["cleanup_dialog_screen"], latest_screen)
@@ -830,7 +879,7 @@ class DouyinPublish(PublicationReview):
                     row[action] = True
                     self._save(batch)
                 if x >= 52 and y >= 85:
-                    latest = self._capture(target[0])
+                    latest = self._phone_image(row, target)
                     red = _red_action_at(latest, x, y)
                     if (red != _red_action_at(observation["image"], x, y)
                             or red and not _matches_screen(observation["screen"], _screen_regions(latest), ("actions",))):
@@ -853,7 +902,7 @@ class DouyinPublish(PublicationReview):
                         or tuple(row["cleanup_target"]) != target
                         or not _matches_photo_info(row["cleanup_info_screen"], observation["image"])):
                     raise ValueError("只可从已核对的信息页关闭一次说明，随后核对垃圾桶")
-                latest = self._capture(target[0])
+                latest = self._phone_image(row, target)
                 if not _matches_photo_info(row["cleanup_info_screen"], latest):
                     raise ValueError("信息页画面已变化，请保留原片")
                 row["cleanup_info_dismissed"] = True
@@ -1316,7 +1365,7 @@ class DouyinPublish(PublicationReview):
                 raise ValueError("手机视频已变更，请重新检查")
             target = self._target(row)
             self._observation(slot, observation_id, target)
-            latest = self._capture(target[0])
+            latest = self._phone_image(row, target)
             latest_screen = _screen_regions(latest)
             if share_panel:
                 valid_button = (_red_fraction(latest, x, y) < .10
@@ -1597,7 +1646,7 @@ class DouyinPublish(PublicationReview):
         self._recheck_cleanup_media(row)
         if self._target(row) != target:
             raise ValueError("复核时手机连接发生变化，请保留原片")
-        latest = self._capture(target[0])
+        latest = self._phone_image(row, target)
         if not _matches_screen(observation["screen"], _screen_regions(latest)):
             self._observations.pop(slot, None)
             raise ValueError("相册画面已变化，请重新查看当前原片")

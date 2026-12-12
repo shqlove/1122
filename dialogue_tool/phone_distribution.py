@@ -37,16 +37,21 @@ def devices(*, timeout=12):
     return found
 
 
-def usb_screenshot(uid):
+def usb_screenshot(uid, *, timeout=6):
+    """Read only the explicitly bound USB device, never the first or Wi-Fi peer."""
     import base64
     import http.client
     import io
     import tidevice
     from PIL import Image
 
-    with closing(tidevice.Device(uid).create_inner_connection(8100)) as connection:
+    mux = tidevice.Usbmux()
+    matches = [d for d in mux.device_list() if uid and d.udid == uid and d.conn_type == "usb"]
+    if len(matches) != 1:
+        raise ValueError("无法唯一匹配绑定的 USB 手机")
+    with closing(mux.connect_device_port(matches[0].device_id, 8100)) as connection:
         sock = connection.get_socket()
-        sock.settimeout(6)
+        sock.settimeout(timeout)
         sock.sendall(b"GET /screenshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         with http.client.HTTPResponse(sock) as response:
             response.begin()

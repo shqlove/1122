@@ -23,6 +23,9 @@ DELETE_VIDEO = (50, 84)
 
 @pytest.fixture
 def session(tmp_path, monkeypatch):
+    def unavailable(uid, **options):
+        raise OSError("simulated USB disconnect")
+    monkeypatch.setattr(publishing, "usb_screenshot", unavailable)
     publisher = publishing.DouyinPublish(tmp_path, postprocess_root=tmp_path / "post")
     save_json(publisher.distribution.root / "phones.json", {"01": "stable-01", "02": "stable-02"})
     monkeypatch.setattr(publishing, "devices", lambda **options: {
@@ -142,6 +145,8 @@ def test_desktop_preflight_finishes_before_worker_on_bad_capture(session, monkey
     assert batch["status"] == "finished"
     failed, unassigned = batch["rows"]
     assert failed["status"] == "blocked" and diagnosis in failed["detail"]
+    if output in {"missing", "corrupt", "rejected"}:
+        assert "USB 截图失败" in failed["detail"] and "效卫备用截图失败" in failed["detail"]
     assert failed["target"]["filename"] == VIDEO
     assert unassigned["status"] == "blocked" and "未给这台手机指定" in unassigned["detail"]
     assert publisher.state()["batch"] == batch
@@ -164,13 +169,13 @@ def test_preflight_only_dispatches_phone_with_readable_frame(session, monkeypatc
     monkeypatch.setattr(publishing, "request", request)
     # 01 disappears between list and capture. 02 still has a usable frame.
     online = publishing.devices()
-    listings = iter([online, {"stable-02": online["stable-02"]}])
-    monkeypatch.setattr(publishing, "devices", lambda: next(listings))
+    listings = iter([online])
+    monkeypatch.setattr(publishing, "devices", lambda: next(listings, {"stable-02": online["stable-02"]}))
     batch = publisher.begin(["01", "02"])
     failed, healthy = batch["rows"]
     assert failed["status"] == "blocked" and "手机离线" in failed["detail"]
     assert healthy["status"] == "running"
-    assert requests == [("screenFile", "live-01"), ("screenFile", "live-02")]
+    assert requests == [("screenFile", "live-02")]
     assert not publisher._observations
     dispatched = []
     monkeypatch.setattr(douyin_agent, "_run_phone", lambda _p, _b, row, *_: dispatched.append(row["slot"]))
@@ -1392,12 +1397,11 @@ def test_follow_conflicts_at_confirmation_only_on_matching_phone(session):
 
 
 def test_review_requires_two_fresh_bound_screens_and_explicit_confirmation(session, monkeypatch):
-    from dialogue_tool import publication_review
     api, fake = session
     _seed_other_publication(api, "submission_unknown")
     item, = api.state()["pending_reviews"]
     ref = (item["batch_id"], item["slot"], item["revision"])
-    monkeypatch.setattr(publication_review, "usb_screenshot", lambda uid: api._capture("live-01"))
+    monkeypatch.setattr(publishing, "usb_screenshot", lambda uid, **kw: api._capture("live-01"))
     with api.distribution.occupy(["01"], "关注"):
         with pytest.raises(ValueError, match="关注"):
             api.review_capture(*ref)
@@ -1466,3 +1470,87 @@ def test_phone_stage_counts_include_direct_delivery_and_only_confirmed_posts(ses
     second = publisher.state()["phones"][1]
     assert not second["has_target"] and second["published_count"] == 2
     assert not second["ready_sha256"] and not fake.taps
+
+
+def test_usb_first_from_preflight_to_final_check(session, monkeypatch):
+    publisher, fake = session
+    frames = []
+    def capture(uid, *, timeout):
+        assert uid == "stable-01" and 0 < timeout <= 3
+        frames.append(uid)
+        image = Image.new("RGB", (750, 1334), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((90, 100, 620, 350), fill=fake.cover)
+        draw.rectangle((385, 1220, 735, 1302), fill="#ff2852")
+        return image
+    monkeypatch.setattr(publishing, "usb_screenshot", capture)
+    monkeypatch.setattr(publisher, "_capture", lambda *a, **k: pytest.fail("unexpected Xiaowei fallback"))
+    batch_id = _prepare(publisher)
+    assert publisher._load(batch_id)["rows"][0]["capture_source"] == "usb"
+    publisher.confirm(batch_id)
+    try:
+        observation = publisher.screen(batch_id, SLOT)
+        assert observation["capture_source"] == "usb"
+        assert observation["images"][0]["width"] == 640
+        publisher.resume_prepared(batch_id, SLOT, observation["observation_id"])
+        for _ in range(2):
+            publisher.gesture(batch_id, SLOT, _observation(publisher, batch_id), "tap", *TARGET)
+        _record(publisher, batch_id, "armed")
+        observed = _observation(publisher, batch_id)
+        before = len(frames)
+        assert _submit(publisher, batch_id, observed)["status"] == "submission_unknown"
+        assert len(frames) == before + 1 and len(fake.taps) == 3
+    finally:
+        publisher.end(batch_id)
+
+
+def test_usb_probe_falls_back_only_for_matching_phone(session, monkeypatch):
+    publisher, fake = session
+    calls = []
+    original = publishing.request
+    def usb(uid, *, timeout):
+        if uid == "stable-02":
+            raise TimeoutError("unavailable")
+        image = Image.new("RGB", (750, 1334), "white")
+        ImageDraw.Draw(image).rectangle((5, 5, 180, 220), fill="blue")
+        return image
+    def record(action, devices, **kwargs):
+        calls.append((action, devices))
+        return original(action, devices, **kwargs)
+    monkeypatch.setattr(publishing, "usb_screenshot", usb)
+    monkeypatch.setattr(publishing, "request", record)
+    first, second = publisher.probe_screens()
+    assert first["ok"] and first["source"] == "usb" and first["width"] == 750
+    assert second["ok"] and second["source"] == "xiaowei"
+    assert calls == [("screenFile", "live-02")] and not fake.taps
+
+
+@pytest.mark.parametrize("read_ok", [True, False])
+def test_usb_reconnect_discards_frame_and_never_uses_stale_serial(session, monkeypatch, read_ok):
+    publisher, fake = session
+    online = publishing.devices()
+    monkeypatch.setattr(publishing, "devices", lambda **kw: online)
+    def usb(uid, **kw):
+        online[uid]["connectTime"] += 1
+        if not read_ok:
+            raise TimeoutError
+        return Image.new("RGB", (200, 450), "white")
+    monkeypatch.setattr(publishing, "usb_screenshot", usb)
+    monkeypatch.setattr(publishing, "request", lambda *a, **kw: pytest.fail("stale device"))
+    batch = publisher.begin(["02"])
+    assert batch["status"] == "finished" and "连接已变化" in batch["rows"][0]["detail"]
+    assert not publisher._observations and not fake.taps
+
+
+def test_usb_screenshot_rejects_wifi_and_ambiguous_device(monkeypatch):
+    import sys
+    devices = [SimpleNamespace(udid="chosen", conn_type="network"),
+               SimpleNamespace(udid="other", conn_type="usb")]
+    mux = SimpleNamespace(device_list=lambda: devices,
+                          connect_device_port=lambda *_: pytest.fail("wrong USB connection"))
+    monkeypatch.setitem(sys.modules, "tidevice", SimpleNamespace(Usbmux=lambda: mux))
+    with pytest.raises(ValueError, match="唯一匹配"):
+        phone_distribution.usb_screenshot("chosen")
+    devices.extend([SimpleNamespace(udid="chosen", conn_type="usb")] * 2)
+    with pytest.raises(ValueError, match="唯一匹配"):
+        phone_distribution.usb_screenshot("chosen")
