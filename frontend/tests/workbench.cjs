@@ -469,6 +469,9 @@ const assert = require("node:assert/strict");
                   text: "1\n00:00:00,000 --> 00:00:01,000\n真实字幕\n",
                   revision: "rev1",
                 };
+              if (name === "workbench_test_asr") return {ok:true,route:"系统代理",elapsed:0.1};
+              if (name === "workbench_check_srt") return {count:1,issues:[]};
+              if (name === "workbench_retry_asr") return {id:"retry",status:"running"};
               if (name === "workbench_start_post")
                 return { id: "run1", status: "running" };
               if (name === "workbench_review") {
@@ -1839,6 +1842,29 @@ const assert = require("node:assert/strict");
   await page.evaluate(()=>{window.__postRuns[0].message='已处理第 2/3 条：换牌桌（已完成 2，失败 0）';window.__postRuns[0].progress.done=2;});
   await page.getByText('已处理第 2/3 条：换牌桌（已完成 2，失败 0）').waitFor();
   assert.equal(await page.getByLabel('后期批次进度').getAttribute('value'),'2');
+  await page.evaluate(()=>{
+    delete window.__postRuns;
+    window.__postRows.push({...window.__postRows[5],id:'post:test:failed',source_id:'ready2k',source_path:'WINK_ABC.mp4',
+      status:'failed',captions:false,asr_blocked:true,asr_task_id:'old-id',source_sha256:'sha-original'});
+  });
+  await page.getByRole('button',{name:'查看失败记录（1）'}).click();
+  await page.getByRole('button',{name:'测试识别连接'}).click();
+  await page.getByText('已连接 · 系统代理 · 0.1 秒').waitFor();
+  await page.getByRole('button',{name:'导入字幕',exact:true}).click();
+  await page.locator('input[accept=".srt"]').setInputFiles({name:'checked.srt',mimeType:'text/plain',
+    buffer:Buffer.from('1\n00:00:00,000 --> 00:00:01,000\n核对字幕\n')});
+  await page.waitForFunction(()=>document.querySelector('.srt-editor')?.value.includes('核对字幕'));
+  await page.getByRole('button',{name:'本地检查时间轴与排版'}).click();
+  await page.getByText('共 1 条，0 条排版问题').waitFor();
+  await page.keyboard.press('Escape');
+  const retryCalls=()=>page.evaluate(()=>window.__calls.filter(c=>c[0]==='workbench_retry_asr'));
+  await page.getByRole('button',{name:'重新识别本条'}).click();
+  await page.getByRole('button',{name:'取消',exact:true}).last().click();
+  assert.deepEqual(await retryCalls(),[]);
+  await page.getByRole('button',{name:'重新识别本条'}).click();
+  await page.getByRole('button',{name:'已核对，确认重新识别'}).click();
+  assert.deepEqual(await retryCalls(),[['workbench_retry_asr','post:test:failed','old-id','sha-original']]);
+  console.log('PASS: ASR probe, SRT import and explicit single-item retry');
   await page.evaluate(()=>{delete window.__postRows; delete window.__postRuns;});
   await page.getByRole('button',{name:'原片库',exact:true}).click();
   await page.getByRole('button',{name:'刷新总览'}).click();

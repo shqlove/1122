@@ -193,4 +193,3 @@ def propose(config, sheet, stage):
             raise ValueError('分镜超过选定片段上限，请调整切点或对白')
         result['warnings'] = [w for p in parts for w in p['warnings']]
     return {'model': AGENT_MODEL, 'stage': stage, 'result': result}
-

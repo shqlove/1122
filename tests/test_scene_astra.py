@@ -79,4 +79,3 @@ def test_generated_image_only_imported(monkeypatch, tmp_path):
         astra.generate_asset({}, store, SHEET, 'a_audio')
     with pytest.raises(ValueError):
         astra._image_bytes({'savedPath': str(tmp_path / 'private.txt')})
-

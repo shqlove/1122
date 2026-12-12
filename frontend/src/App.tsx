@@ -120,6 +120,8 @@ const statusNames: any = {
   submission_unknown: "提交待核查",
   audio_running: "音频处理中",
   canceled: "已取消",
+  extracting: "提取原声", spatial_audio: "空间音效", transcribing: "识别中",
+  caption_check: "字幕校验", rendering: "合成中", checking: "交付检查",
   waiting_captions: "待字幕",
   waiting_native: "待处理",
   prepared: "已准备",
@@ -2062,6 +2064,15 @@ function Post() {
     [edit, setEdit] = useState<any>(null),
     [settings, setSettings] = useState<any>(null),
     [settingsError, setSettingsError] = useState("");
+  const [retry, setRetry] = useState<any>(null);
+  const [connection, setConnection] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  async function openSrt(post: any) {
+    const original = await api("workbench_captions", post.id);
+    setFeedback("");
+    setEdit({...post, ...original});
+  }
   const loadSettings = () => {
     setSettingsError("");
     api("workbench_post_settings")
@@ -2105,18 +2116,46 @@ function Post() {
   useEffect(() => {
     if (chosenFilter === null && lib.items.length) setFilter(filter);
   }, [chosenFilter, filter, lib.items.length]);
-  const versions = filter === "pending2k" ? recommended : filter === "pending" ? pending : visible;
+  const active = lib.runs.some((r: any) => r.status === "running");
+  const needsReview = (v: any) => v.asr_blocked && !(active && v.status === "transcribing" && v.asr_status === "submitting");
+  const failures = visible.filter((v: any) => v.kind === "post" && (v.status === "failed" || needsReview(v)));
+  const versions = filter === "failed" ? failures : filter === "pending2k" ? recommended : filter === "pending" ? pending : visible;
   const items = versions.filter((v: any) => {
     if (!mediaScopeMatches(v, scope, scenes) || (filter === "2k" && !(isUpscale(v) && is2K(v)))) return false;
     return [v.project_name, postVersion(v), v.label, v.profile, v.path, v.source_path, v.archive_path]
       .some(value => String(value || "").toLowerCase().includes(search.trim().toLowerCase()));
   });
   const selected = items.filter((v: any) => postIds.includes(v.id)).map((v: any) => v.id);
-  const active = lib.runs.some((r: any) => r.status === "running");
+  const blocked = items.some((v: any) => selected.includes(v.id) && postFor(v)?.asr_blocked);
+  const batchRetry = [...new Set(items.map(postFor).filter((p: any) =>
+    p?.status === "failed" && !p.asr_blocked && (p.captions || p.asr_status === "complete" ||
+      p.asr_status === "connection_failed")).map((p:any) => p.id))];
   return (
     <>
       <p className="notice subtle">第二步 · 独立后期：请先检查合并原片。只有点击下方“开始 / 继续后期”，才为选中视频添加字幕、空间效果和 BGM；生成完成或进入本页不会自动执行。</p>
       {settingsError ? <div className="notice error" role="alert">后期配置加载失败：{settingsError}<Button variant="outline" onClick={loadSettings}>重试后期配置</Button></div> : !settings ? <p className="muted">正在读取后期配置…</p> : !settings.available && <p className="notice">{settings.message || "未找到本机后期处理程序，请在设置中检查环境。"}</p>}
+      <div className="row wrap post-network">
+        <label>识别连接 <Select aria-label="识别连接方式" value={settings?.asr_network || "system"}
+          disabled={working || checking || active || !settings?.available}
+          onChange={(e:any) => {const mode=e.target.value; setConnection(""); act(async()=>{
+            await api("workbench_post_network",mode);
+            setSettings({...settings,asr_network:mode});
+          });}}>
+          <option value="system">跟随系统</option><option value="direct">直连</option>
+        </Select></label>
+        <Button variant="outline" size="sm" disabled={working || checking || !settings?.available}
+          onClick={async()=>{
+            setChecking(true); setConnection("");
+            try {
+              const r=await api("workbench_test_asr");
+              setConnection(r.ok ? `已连接 · ${r.route} · ${r.elapsed} 秒` : r.error);
+            } catch (e:any) {setConnection(e.message || String(e));} finally {setChecking(false);}
+          }}>{checking ? "检测中…" : "测试识别连接"}</Button>
+        <span role="status" className="muted">{connection || "仅测试连接，不上传音频"}</span>
+        {failures.length > 0 && <Button variant="outline" size="sm" onClick={()=>{
+          setFilter("failed"); setSearch(""); setScope("all"); setPostIds([]);
+        }}>查看失败记录（{failures.length}）</Button>}
+      </div>
       <div className="post-flow">
         <Card>
           <CardContent>
@@ -2161,6 +2200,7 @@ function Post() {
         <Select aria-label="后期版本筛选" value={filter} onChange={(e: any) => {setFilter(e.target.value); setPostIds([]);}}>
           <option value="pending2k">待后期 · 高清与超清衍生版（推荐）</option>
           <option value="pending">全部待后期</option>
+          <option value="failed">失败与待核查（含历史版本）</option>
           <option value="2k">仅 2K 超清</option>
           <option value="all">全部可后期（含已完成）</option>
         </Select>
@@ -2176,13 +2216,20 @@ function Post() {
         缺少字幕时，会将所选原片音轨交给阿里云识别，再由 FFmpeg 合成字幕。
         完成记录自动复用；只处理本次明确勾选的视频。
       </div>
-      <div className="batch-toolbar"><Button variant="outline" disabled={!items.length} onClick={() => setPostIds(items.map((v: any) => v.id))}>全选当前筛选结果</Button><span>已选 {selected.length} 条</span></div>
+      <div className="batch-toolbar"><Button variant="outline" disabled={!items.length} onClick={() => setPostIds(items.map((v: any) => v.id))}>全选当前筛选结果</Button><span>已选 {selected.length} 条</span>
+        {batchRetry.length > 0 && <Button variant="outline" onClick={()=>setPostIds(
+          items.filter((v:any)=>batchRetry.includes(postFor(v)?.id)).filter((v:any,i:number,rows:any[]) =>
+            rows.findIndex(r=>postFor(r)?.id===postFor(v)?.id)===i).map((v:any)=>v.id)
+        )}>仅选可继续的失败项（{batchRetry.length}）</Button>}
+      </div>
+      {blocked && <p className="notice error">已选条目含结果不明的识别任务。请核对后单独重试，或先取消勾选。</p>}
       <div className="post-table">
         <div className="table-head">
           {["片名", "版本", "分辨率 / 时长", "质检状态", "后期状态", "操作"].map(label => <span key={label}>{label}</span>)}
         </div>
-        {items.map((v: any) => (
-          <div className="table-row" key={v.id}>
+        {items.map((v: any) => {
+          const post = postFor(v);
+          return <div className="table-row" key={v.id}>
             <label className="check-label">
               <input type="checkbox" checked={selected.includes(v.id)} onChange={e =>
                 setPostIds(e.target.checked ? [...selected, v.id] : selected.filter((id: string) => id !== v.id))} />
@@ -2191,23 +2238,11 @@ function Post() {
             <div>{postVersion(v)}{v.kind === "post" && <small>{v.profile}</small>}</div>
             <div>{v.width && v.height ? `${v.width}×${v.height}` : v.resolution || "未知尺寸"}<small>{v.duration ? `${Number(v.duration).toFixed(1)} 秒` : "未知时长"}</small></div>
             <span>{v.qc_status === "approved" ? "已通过" : v.qc_status === "needs_work" ? "需处理" : "待质检"}</span>
-            <div>{postFor(v) ? <Status value={postFor(v).status} /> : "待后期"}</div>
-            <div className="row">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!v.captions}
-                onClick={() =>
-                  act(async () =>
-                    setEdit({
-                      ...v,
-                      ...(await api("workbench_captions", v.id)),
-                    }),
-                  )
-                }
-              >
-                编辑字幕
-              </Button>
+            <div>{post ? needsReview(post) ? <Badge variant="secondary">待核查</Badge> : <Status value={post.status} /> : "待后期"}
+              {post?.stage_label && post.status !== "complete" && <small>{post.stage_label}</small>}</div>
+            <div className="row wrap">
+              <Button variant="ghost" size="sm" disabled={!post || active || working}
+                onClick={()=>act(()=>openSrt(post))}>{post && !post.captions ? "导入字幕" : "编辑字幕"}</Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -2216,8 +2251,19 @@ function Post() {
                 仅选此条
               </Button>
             </div>
-          </div>
-        ))}
+            {post && (post.status==="failed" || needsReview(post)) && <div className="post-issue">
+              <strong>{post.asr_blocked ? "识别结果不明，请先核对用量和原任务" : post.asr_status==="connection_failed" ? "连接失败，未上传音频" : post.stage_label || "处理失败"}</strong>
+              <p>{post.asr_error || post.error}</p>
+              {post.first_error && post.first_error !== (post.asr_error || post.error) && <p>首次错误 · {post.first_error}</p>}
+              {post.asr_task_id && <p>识别编号 {post.asr_task_id}　{post.asr_time && new Date(post.asr_time * 1000).toLocaleString()}
+                {post.asr_route && " · " + post.asr_route}{post.asr_sent_bytes != null && ` · 已发送 ${post.asr_sent_bytes} 字节`}</p>}
+              {post.asr_blocked ? <Button size="sm" disabled={active || working} onClick={()=>setRetry(post)}>重新识别本条</Button> :
+                (post.captions || post.asr_status==="complete") ?
+                  <Button size="sm" variant="outline" disabled={active || working} onClick={()=>act(()=>api("workbench_start_post",[post.id],false,null),"已从缓存继续合成")}>仅重新合成</Button> :
+                  <Button size="sm" variant="outline" disabled={active || working} onClick={()=>setPostIds([v.id])}>选择此条继续</Button>}
+            </div>}
+          </div>;
+        })}
         {!items.length && (
           <Empty
             title="当前筛选没有视频"
@@ -2236,11 +2282,18 @@ function Post() {
         </Button>
         <Button
           disabled={
-            working || active || !selected.length || !settings?.available || !!settingsError
+            working || active || blocked || !selected.length || !settings?.available || !!settingsError
           }
           onClick={() =>
             act(
-              async () => { await api("workbench_start_post", selected, true, null); setPostIds([]); },
+              async () => {
+                const scopeIds = selected.map((id:string) => {
+                  const post = postFor(byId.get(id));
+                  return post?.status === "failed" ? post.id : id;
+                });
+                await api("workbench_start_post", [...new Set(scopeIds)], true, null);
+                setPostIds([]);
+              },
               "已启动所选视频的后期处理",
             )
           }
@@ -2260,6 +2313,8 @@ function Post() {
                 <div>
                   <strong>{r.count} 条视频</strong>
                   <p>{r.message}</p>
+                  {r.errors?.length > 0 && <details><summary>查看 {r.errors.length} 条失败原因</summary>
+                    {r.errors.map((issue:any,i:number)=><p key={i}>{issue.title} · {issue.error}</p>)}</details>}
                   {r.progress && <progress aria-label="后期批次进度" max={r.progress.total} value={r.progress.done + r.progress.failed} />}
                   <small>
                     {new Date(r.started_at * 1000).toLocaleString()}
@@ -2271,6 +2326,18 @@ function Post() {
           ))}
         </>
       )}
+      {retry && <Modal title="重新识别这一条原片？" description="上次识别结果不明。请核对服务记录，再决定是否重新上传。" onClose={()=>setRetry(null)}>
+        <strong>{retry.project_name} · {retry.duration} 秒</strong>
+        <p>旧识别编号 {retry.asr_task_id}</p>
+        <p>仅重新上传这一条原片的音轨到阿里云，可能再次计费。保留原任务记录，识别成功后继续合成。</p>
+        <div className="row wrap">
+          <Button variant="outline" onClick={()=>setRetry(null)}>取消</Button>
+          <Button disabled={active || working} onClick={()=>act(async()=>{
+            await api("workbench_retry_asr",retry.id,retry.asr_task_id,retry.source_sha256);
+            setRetry(null); setPostIds([]);
+          },"已启动单条识别重试")}>已核对，确认重新识别</Button>
+        </div>
+      </Modal>}
       {edit && (
         <Modal
           title={`${edit.project_name} · 编辑字幕`}
@@ -2278,11 +2345,31 @@ function Post() {
           wide
           onClose={() => setEdit(null)}
         >
+          <label>导入同一原片的真实 SRT（UTF-8）
+            <input type="file" accept=".srt" onChange={async e=>{
+              const file=e.target.files?.[0];
+              if (!file) return;
+              if (file.size>800000) {setFeedback("字幕文件过大"); return;}
+              const text=await file.text();
+              setEdit((old:any)=>old?.id===edit.id?{...old,text}:old); setFeedback("");
+            }}/>
+          </label>
           <Textarea
             className="srt-editor"
             value={edit.text}
-            onChange={(e) => setEdit({ ...edit, text: e.target.value })}
+            disabled={working}
+            onChange={(e) => {setEdit({ ...edit, text: e.target.value }); setFeedback("");}}
           />
+          <div className="row wrap">{[false,true].map(ai=><Button key={String(ai)} variant="outline"
+            disabled={working || !edit.text.trim()} onClick={()=>act(async()=>{
+              try {
+                const c=await api("workbench_check_srt",edit.id,edit.text,ai);
+                setFeedback([`共 ${c.count} 条，${c.issues.length} 条排版问题`,...c.issues,
+                  ai && (c.reference ? "已对照当次制作单" : "无对应历史制作单，仅检查文字"), c.advice].filter(Boolean).join("\n"));
+              } catch(e:any){setFeedback(e.message || String(e));}
+            })}>{ai?"Astra 校对字幕":"本地检查时间轴与排版"}</Button>)}</div>
+          <small>校对会将字幕和可用的历史对白发送给 Astra，只提供修改建议。</small>
+          {feedback && <p role="status" className="srt-feedback">{feedback}</p>}
           <Button
             disabled={working || active || !edit.text.trim()}
             onClick={() =>

@@ -21,7 +21,7 @@ Windows 11 x64（无独立显卡）/ macOS 开发验证版。GitHub 仓库标识
 ### 源码仓库与本机资源
 
 - 成功模板的原始参考音频仅保留在已配置的本机：`dialogue_tool/resources/h3-first-v1/voice.mp3`。新机器需恢复用户持有且 SHA256 与 `baseline.json` 一致的文件；也可使用手动参数及图片组自有音色。不要用测试音频替代生产音色。
-- 后期程序是独立本地依赖，默认在相邻的“视频后期处理”目录，可用 `settings.local.json` 的 `postprocess_root` 指定。需它自己的 `流程配置.json`、阿里云凭据及 BGM；缺失时工作台明确显示不可用。
+- 工作台自带后期运行代码，配置、运行环境和历史数据默认位于相邻的“视频后期处理”目录，可用 `settings.local.json` 的 `postprocess_root` 指定。需本机 `流程配置.json`、阿里云凭据及 BGM。详见[连接检测、字幕导入与后期恢复](docs/后期恢复.md)。
 - 前端：Node 22，`npm ci --prefix frontend`，`npm run build --prefix frontend`，`npm test --prefix frontend`。测试前需 Python 环境（Windows 默认 `.venv`，也可设置 `PYTHON`）。前端构建产物位于 `dialogue_tool/ui/app/`。
 - Python：`python -m pip install -e '.[test,desktop]'`，`python -m pytest -q`。无业务音频的 CI 使用 `WORKBENCH_TEST_SYNTHETIC_VOICE=1`，仅在测试进程里临时注入合成音频；FFmpeg 合并测试仍处理真实视频文件。
 - CI 覆盖 Python 回归、Windows CPU 冒烟、React 构建、桌面接口合同及浏览器交互；不会付费生成视频。

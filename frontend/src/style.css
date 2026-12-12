@@ -718,6 +718,11 @@ h1 {
   font-size: 12px;
   color: #8b99ab;
 }
+.post-network { margin: 12px 0; font-size: 13px; }
+.post-network label { display: flex; align-items: center; gap: 8px; }
+.post-issue { grid-column: 1/-1; background: #fff8ef; border: 1px solid #f1dec3; color: #71421e; padding: 12px; border-radius: 8px; overflow-wrap: anywhere; }
+.post-issue p { margin: 5px 0; line-height: 1.55; }
+.srt-feedback { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 170px; overflow: auto; font-size: 13px; line-height: 1.65; }
 .post-table {
   border: 1px solid #e5ebf3;
   border-radius: 11px;

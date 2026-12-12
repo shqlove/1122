@@ -411,6 +411,68 @@ def test_reject_unknown_and_unarchived_paths(wb, monkeypatch):
         api.workbench_start_post([key])
 
 
+def test_post_retry_requires_current_single_confirmation_and_network_snapshot(wb, monkeypatch):
+    api, _, root, source, _ = wb
+    path = root / 'batches' / 'batch1' / 'manifest.json'
+    manifest = read_json(path)
+    job = manifest['jobs'][0]
+    for field in ('output', 'outputSha256', 'captions'):
+        job.pop(field)
+    sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    job.update(status='failed', sourceSha256=sha, aliyun={'task_id': 'old', 'status': 'uncertain'})
+    save_json(path, manifest)
+    calls = []
+    monkeypatch.setattr('dialogue_tool.workbench.subprocess.Popen', lambda *a, **k: calls.append(a))
+    key = 'post:batch1:job1'
+    raw = next(i['id'] for i in api.workbench_library()['items'] if i['kind'] == 'generation')
+    for item in [key, raw]:
+        with pytest.raises(ValueError, match='结果不明'):
+            api.workbench_start_post([item])
+    with pytest.raises(ValueError, match='已变化'):
+        api.workbench_retry_asr(key, 'stale', sha)
+    with pytest.raises(ValueError, match='已变化'):
+        api.workbench_retry_asr(key, 'old', 'stale')
+    with pytest.raises(ValueError, match='未知连接方式'):
+        api.workbench_post_network('unknown')
+    assert api._post_network() == 'system'
+    assert api.workbench_post_network('direct') == 'direct'
+    state = api.workbench_retry_asr(key, 'old', sha)
+    request = read_json(root / 'workbench-runs' / state['id'] / 'request.json')
+    assert [i['item_id'] for i in request['items']] == [key]
+    assert request['network'] == 'direct'
+    assert request['retry'] == dict(batch_id='batch1', job_id='job1', task_id='old', source_sha256=sha)
+    with pytest.raises(ValueError, match='正在处理'):
+        api.workbench_retry_asr(key, 'old', sha)
+    assert len(calls) == 1
+
+
+def test_srt_local_check_and_optional_text_review(wb, monkeypatch):
+    api, _, root, _, _ = wb
+    path = root / 'batches' / 'batch1' / 'manifest.json'
+    manifest = read_json(path)
+    manifest['jobs'][0]['media'] = dict(duration=2, width=720, height=540)
+    save_json(path, manifest)
+    cfg = read_json(root / '流程配置.json')
+    cfg['captions'] = {'style': {}}
+    save_json(root / '流程配置.json', cfg)
+    key = 'post:batch1:job1'
+    text = api.workbench_captions(key)['text']
+    calls = []
+    monkeypatch.setattr('dialogue_tool.scene_astra._turn',
+                        lambda _, prompt, schema: calls.append(prompt) or {'advice': '无需修改'})
+    from types import SimpleNamespace
+    monkeypatch.setattr('dialogue_tool.post_runtime.media_pipeline.CaptionLayout',
+                        lambda *_: SimpleNamespace(fits=lambda line: len(line) <= 5))
+    with pytest.raises(ValueError, match='超出'):
+        api.workbench_check_srt(key, text.replace('01,000', '03,000'))
+    assert api.workbench_check_srt(key, text + '过长')['issues']
+    assert api.workbench_check_srt(key, text) == {'count': 1, 'issues': []}
+    assert not calls
+    result = api.workbench_check_srt(key, text, True)
+    assert result['reference'] is False and result['advice'] == '无需修改'
+    assert len(calls) == 1 and '真实字幕' in calls[0]
+
+
 def test_caption_edit_stale_revision_cannot_start(wb, monkeypatch):
     api, _, _, _, _ = wb
     monkeypatch.setattr('dialogue_tool.workbench.subprocess.Popen', lambda *a, **k: pytest.fail('must not spawn'))

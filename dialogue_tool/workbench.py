@@ -18,6 +18,7 @@ import time
 import uuid
 
 from .settings import ROOT
+from .post_support import PostSupport, diagnostics
 
 _post_launch_lock = threading.RLock()
 BRIDGE_KINDS = ('assembly', 'external', 'repair', 'upscale')
@@ -89,7 +90,7 @@ def media_identity(kind, project_id, group_id, record, fallback):
 from .studio_workbench import StudioWorkbenchMixin
 
 
-class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
+class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin, PostSupport):
     def _migrate_media_trash(self):
         # Run on application startup, never from the read-only library/task view.
         from .project_run import workflow_lock
@@ -423,7 +424,7 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                               'resolution': parent.get('resolution'),
                               'source_sha256': source_sha, 'output_sha256': job.get('outputSha256'),
                               'publication': publications.find(job.get('outputSha256'), source_sha, include_drafts=True),
-                              'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'),
+                              'batch_id': manifest['id'], 'job_id': job['id'], 'status': job.get('status'), **diagnostics(job),
                               'path': job.get('output'), 'available': bool(job.get('output') and Path(job['output']).is_file()),
                               'duration': job.get('media', {}).get('duration'),
                               'created_at': job.get('updatedAt') or job.get('createdAt', 0),
@@ -685,10 +686,13 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
         if not path.is_file():
             return {'available': False, 'message': '未找到本机后期处理程序'}
         cfg = read_json(path)
-        return {'available': True, 'profile': cfg['profileVersion'], 'audio': cfg['audio'],
+        return {'available': True, 'asr_network': self._post_network(), 'profile': cfg['profileVersion'], 'audio': cfg['audio'],
                 'captions': cfg['captions'], 'output_root': cfg['outputRoot'], 'bgm': Path(cfg['bgmPath']).name}
 
     def workbench_start_post(self, item_ids, recognize=True, caption_edit=None):
+        return self._launch_post(item_ids, recognize, caption_edit)
+
+    def _launch_post(self, item_ids, recognize, caption_edit, retry=None):
         with self.lock, _post_launch_lock:
             if not isinstance(item_ids, list) or not item_ids or len(item_ids) > 100:
                 raise ValueError('请选择1–100条视频')
@@ -700,6 +704,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                 raise ValueError('所选视频已变化，请刷新')
             root = self._post_root()
             cfg = read_json(root / '流程配置.json')
+            if recognize and cfg.get('captions', {}).get('provider', 'Aliyun') != 'Aliyun':
+                raise ValueError('请使用当前阿里云真实时间轴配置')
             if cfg['audio'].get('engine') != 'local-spatial':
                 raise ValueError('当前后期默认配置须为本地空间效果')
             requests, sources = [], set()
@@ -743,15 +749,38 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
                     continue
                 sources.add(source)
                 from .video_archive import digest
-                requests.append({'source': source, 'source_sha256': digest(source), 'item_id': key, 'project_name': item.get('project_name'),
+                source_sha = digest(source)
+                if item['kind'] == 'post' and item.get('source_sha256') and source_sha != item['source_sha256']:
+                    raise ValueError('原片已变化，不能继续原后期任务')
+                linked = [r for r in known.values() if r['kind'] == 'post' and
+                          (r.get('source_id') == key or r.get('source_path') == source or r['id'] == key)
+                          and r.get('source_sha256') == source_sha]
+                if retry:
+                    if (not item.get('asr_blocked') or retry['task_id'] != item.get('asr_task_id')
+                            or source_sha != retry['source_sha256'] or any(
+                                r.get('captions') or r.get('asr_status') == 'complete' or
+                                (r.get('asr_blocked') and r.get('asr_task_id') != retry['task_id']) for r in linked)):
+                        raise ValueError('识别状态已变化或已有字幕，请刷新后核对原任务')
+                    retry.update(batch_id=item['batch_id'], job_id=item['job_id'])
+                elif recognize and not caption_edit and any(r.get('asr_blocked') for r in linked) and not any(
+                        r.get('captions') or r.get('asr_status') == 'complete' for r in linked):
+                    raise ValueError('识别结果不明，请核对旧任务后使用单条重新识别，未上传音频')
+                requests.append({'source': source, 'source_sha256': source_sha, 'item_id': key, 'project_name': item.get('project_name'),
                                  'project_id': item.get('project_id'),
                                  'group_id': item.get('group_id'), 'group_ids': item.get('group_ids')})
+                if item['kind'] == 'post' and item['status'] == 'failed' and not retry and not caption_edit:
+                    requests[-1]['resume'] = {'batch_id': item['batch_id'], 'job_id': item['job_id']}
             if caption_edit:
                 if len(item_ids) != 1 or not isinstance(caption_edit.get('text'), str) or len(caption_edit['text']) > 200000:
                     raise ValueError('每次只编辑一条视频的字幕')
                 original = self.workbench_captions(item_ids[0])
                 if original['revision'] != caption_edit.get('revision'):
                     raise ValueError('字幕已变化，请重新打开后编辑')
+                if recognize:
+                    raise ValueError('字幕修订不应重新识别')
+                check = self.workbench_check_srt(item_ids[0], caption_edit['text'])
+                if check['issues']:
+                    raise ValueError(check['issues'][0])
             run_id = uuid.uuid4().hex
             folder = self._post_run_root() / run_id
             state = {'id': run_id, 'status': 'running', 'started_at': time.time(), 'heartbeat': time.time(),
@@ -759,7 +788,8 @@ class WorkbenchMixin(StudioWorkbenchMixin, BatchWorkbenchMixin):
             save_json(folder / 'state.json', state)
             save_json(folder / 'config.json', cfg)
             save_json(folder / 'request.json', {'items': requests, 'recognize': bool(recognize),
-                      'caption_edit': caption_edit, 'runtime': str(root), 'state': state})
+                      'caption_edit': caption_edit, 'runtime': str(root), 'state': state,
+                      'network': self._post_network(), 'retry': retry})
             try:
                 log = (folder / 'runner.log').open('wb')
                 try:
